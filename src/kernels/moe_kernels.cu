@@ -7301,6 +7301,7 @@ void dispatch_moe_prefill_v4_impl(
 static int32_t* g_moe_small_uniq_counter = nullptr;
 static bool     g_moe_allow_persist_l2   = true;
 static bool     g_moe_qmma_default       = false;
+static bool     g_moe_deterministic      = false;
 static int      g_moe_track_a_cohort_rows = 0;
 
 void set_moe_small_uniq_counter(int32_t* d_counter) {
@@ -8027,6 +8028,10 @@ void set_moe_prefill_qmma_default(bool enable) {
     g_moe_qmma_default = enable;
 }
 
+void set_moe_deterministic_mode(bool enable) {
+    g_moe_deterministic = enable;
+}
+
 void set_moe_prefill_track_a_cohort_default(int rows) {
     g_moe_track_a_cohort_rows = rows;
 }
@@ -8087,7 +8092,7 @@ void launch_moe_mxfp4_latent(
     // Zero-Sync GPU-Only Deduplicated MoE Path (T = 2..32):
     // Eliminates ALL 28 CPU-GPU stream syncs per decode/verify step AND deduplicates
     // hot shared experts across up to R=32 concurrent verify rows (C=16 K=1 / C=32 K=0)!
-    if (T >= 2 && T <= 32 && experts.num_experts <= 512) {
+    if (!g_moe_deterministic && T >= 2 && T <= 32 && experts.num_experts <= 512) {
         g_dedup.ensure();
 
         int32_t* gtok = gather_idx_scratch ? gather_idx_scratch : g_dedup.d_gtok;
@@ -8368,7 +8373,7 @@ void launch_moe_mxfp4_latent(
     }
 
     // P0.4 / Round 2 Bet 1A: Zero-Sync GPU-Scheduled Pipelined Direct TC Prefill MoE (T > 32)!
-    if (T > 32 && experts.num_experts <= 512 && x_grouped_scratch && o_grouped_scratch &&
+    if ((g_moe_deterministic || T > 32) && experts.num_experts <= 512 && x_grouped_scratch && o_grouped_scratch &&
         gather_idx_scratch && gather_wt_scratch)
     {
         const int E = experts.num_experts;

@@ -6,6 +6,8 @@
 #include <cuda_runtime.h>
 #include <deque>
 #include <functional>
+#include <future>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -109,6 +111,38 @@ struct ConcurrentRequest {
     std::function<void(const GenerationStats&)> on_done;
     int cache_before_suffix = 0;  // Transient assistant prefix, still part of prompt_ids.
     std::shared_ptr<PromptScoreSink> score_sink; // Optional prompt NLL scoring sink for echo/prompt_logprobs.
+    ResolvedControlVector control_vector;
+};
+
+struct DiagTask {
+    enum class Kind { CAPTURE, LOGPROBS } kind = Kind::CAPTURE;
+    // Capture inputs
+    std::vector<std::vector<int>> prompt_ids_list;
+    std::vector<int> layers;
+    std::vector<std::string> sites;
+    std::vector<std::vector<int>> positions_per_prompt;
+    bool squeeze_pos = true;
+    GlpStreamConvention stream_mode = GlpStreamConvention::CONCAT;
+    std::string out_safetensors_path;
+    std::string position_str;
+    std::string stream_mode_str;
+    // Logprobs inputs
+    std::vector<int> full_ids;
+    int prompt_len = 0;
+    std::vector<int> scored_positions;
+    std::vector<int> scored_token_ids;
+    int top_k = 64;
+    std::vector<std::vector<int>> target_token_ids;
+    int gate_pos = -1;
+    int steer_from_pos = 0;
+    // Shared
+    ResolvedControlVector cv;
+    // Outputs
+    bool ok = false;
+    std::string error;
+    std::string json_out;
+    double elapsed_ms = 0.0;
+    std::promise<void> done_promise;
 };
 
 class NemoChonkEngine {
@@ -235,6 +269,41 @@ public:
     const DeviceProfile& device() const { return device_; }
     const ModelWeights& weights() const { return weights_; }
     bool has_vision() const { return has_vision_; }
+
+    // Hademarus Tier 1 + Tier 2 API
+    ControlVectorRegistry& cv_registry() { return cv_registry_; }
+    const ControlVectorRegistry& cv_registry() const { return cv_registry_; }
+    const std::string& model_quant_sha256() const { return quant_sha256_; }
+    const std::string& model_quant_spec() const { return quant_spec_; }
+    const std::string& model_kv_quant() const { return kv_quant_str_; }
+    static int compute_two_stage_gate_pos(const std::vector<int>& prompt_ids);
+
+    bool execute_diag_capture(
+        const std::vector<std::vector<int>>& prompt_ids_list,
+        const std::vector<int>& layers,
+        const std::vector<std::string>& sites,
+        const std::vector<std::vector<int>>& positions_per_prompt,
+        bool squeeze_pos,
+        GlpStreamConvention stream_mode,
+        const ResolvedControlVector& cv,
+        const std::string& out_safetensors_path,
+        const std::string& position_str,
+        const std::string& stream_mode_str,
+        double& elapsed_ms_out,
+        std::string& err_out);
+
+    bool execute_diag_logprobs(
+        const std::vector<int>& full_ids,
+        int prompt_len,
+        const std::vector<int>& scored_positions,
+        const std::vector<int>& scored_token_ids,
+        int top_k,
+        const std::vector<std::vector<int>>& target_token_ids,
+        const ResolvedControlVector& cv,
+        int gate_pos,
+        int steer_from_pos,
+        std::string& json_out,
+        std::string& err_out);
 
 private:
     void allocate_scratchpads();
@@ -552,6 +621,38 @@ private:
     std::mutex queue_mu_;
     std::condition_variable queue_cv_;
     std::deque<ConcurrentRequest> pending_queue_;
+    std::deque<std::shared_ptr<DiagTask>> diag_queue_;
+    ControlVectorRegistry cv_registry_;
+    DiagCapturePlan* active_capture_ = nullptr;
+    bool diag_deterministic_ = false;
+    std::string quant_sha256_;
+    std::string quant_spec_;
+    std::string kv_quant_str_;
+
+    void init_glp_metadata();
+    void capture_bf16_site_chunk(int bi, GlpHookSite site, const __nv_bfloat16* buf,
+                                 int num_streams, int dim, int T, int tok_pos_base);
+    void capture_router_logits_if_needed(int bi, int T, int slot_idx);
+    void apply_glp_site_single(int bi, GlpHookSite site, __nv_bfloat16* buf,
+                               int num_streams, int dim, int T, int slot_idx);
+    void apply_glp_site_lanes(int bi, GlpHookSite site, __nv_bfloat16* buf,
+                              int num_streams, int dim, const SpecLane* lanes, int num_lanes);
+    bool slot_needs_residual_hook(int bi, int slot_idx) const;
+    bool lanes_need_site_hook(int bi, GlpHookSite site, const SpecLane* lanes, int num_lanes) const;
+    bool lanes_have_any_cv(const SpecLane* lanes, int num_lanes) const;
+    void wide_write_hook_and_read_single(
+        int bi, __nv_bfloat16* wide_buf, const __nv_bfloat16* u1, const __nv_bfloat16* u2,
+        const __nv_bfloat16* write_logit, const __nv_bfloat16* retention_logit,
+        const __nv_bfloat16* next_r1_logit, const __nv_bfloat16* next_n1_w, __nv_bfloat16* next_o1,
+        const __nv_bfloat16* next_r2_logit, const __nv_bfloat16* next_n2_w, __nv_bfloat16* next_o2,
+        int T, int slot_idx);
+    void wide_write_hook_and_read_lanes(
+        int bi, __nv_bfloat16* wide_buf, const __nv_bfloat16* u1, const __nv_bfloat16* u2,
+        const __nv_bfloat16* write_logit, const __nv_bfloat16* retention_logit,
+        const __nv_bfloat16* next_r1_logit, const __nv_bfloat16* next_n1_w, __nv_bfloat16* next_o1,
+        const __nv_bfloat16* next_r2_logit, const __nv_bfloat16* next_n2_w, __nv_bfloat16* next_o2,
+        const SpecLane* lanes, int num_lanes, int total_rows);
+    void process_one_diag_task(const std::shared_ptr<DiagTask>& task, int diag_slot);
     std::atomic<int> active_sessions_{0};
     std::atomic<int> pending_requests_{0};
     std::atomic<int64_t> kv_used_tokens_{0};

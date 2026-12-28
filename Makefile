@@ -54,7 +54,8 @@ KERNEL_SRCS := \
 	src/kernels/moe_kernels.cu \
 	src/kernels/lm_head_mtp.cu \
 	src/kernels/vision_kernels.cu \
-	src/kernels/rdma_collectives.cu
+	src/kernels/rdma_collectives.cu \
+	src/kernels/glp_kernels.cu
 
 KERNEL_OBJS := $(patsubst src/kernels/%.cu,$(BUILD_DIR)/k_%.o,$(KERNEL_SRCS))
 LOADER_OBJ  := $(BUILD_DIR)/weight_loader.o
@@ -62,7 +63,9 @@ TP_OBJ      := $(BUILD_DIR)/tp_comm.o
 RDMA_OBJ    := $(BUILD_DIR)/rdma_mesh.o
 SHM_OBJ     := $(BUILD_DIR)/shm_ring.o
 SHM_SO      := $(BUILD_DIR)/libnc_shm.so
+GLP_OBJ     := $(BUILD_DIR)/glp_loader.o
 ENGINE_OBJ  := $(BUILD_DIR)/engine.o
+ENG_GLP_OBJ := $(BUILD_DIR)/engine_glp.o
 MAIN_OBJ    := $(BUILD_DIR)/main.o
 TEST_OBJ    := $(BUILD_DIR)/test_kernels.o
 
@@ -94,7 +97,13 @@ $(SHM_OBJ): src/shm_ring.c | $(BUILD_DIR)
 $(SHM_SO): $(SHM_OBJ) | $(BUILD_DIR)
 	$(CC) -shared -o $@ $< -lpthread -lrt
 
+$(GLP_OBJ): src/glp_loader.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -MF $(@:.o=.d) -c $< -o $@
+
 $(ENGINE_OBJ): src/engine.cu | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -MF $(@:.o=.d) -c $< -o $@
+
+$(ENG_GLP_OBJ): src/engine_glp.cu | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -MF $(@:.o=.d) -c $< -o $@
 
 $(MAIN_OBJ): src/main.cpp | $(BUILD_DIR)
@@ -103,10 +112,10 @@ $(MAIN_OBJ): src/main.cpp | $(BUILD_DIR)
 $(TEST_OBJ): tests/test_kernels.cu | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -MF $(@:.o=.d) -c $< -o $@
 
-$(BUILD_DIR)/nemochonk_engine: $(KERNEL_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(MAIN_OBJ)
+$(BUILD_DIR)/nemochonk_engine: $(KERNEL_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(GLP_OBJ) $(ENGINE_OBJ) $(ENG_GLP_OBJ) $(MAIN_OBJ)
 	$(NVCC) $(GENCODE) $^ -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_kernels: $(KERNEL_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(TEST_OBJ)
+$(BUILD_DIR)/test_kernels: $(KERNEL_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(GLP_OBJ) $(ENGINE_OBJ) $(ENG_GLP_OBJ) $(TEST_OBJ)
 	$(NVCC) $(GENCODE) $^ -o $@ $(LDFLAGS)
 
 $(HOST_TESTS): $(BUILD_DIR)/%: tests/%.cpp | $(BUILD_DIR)

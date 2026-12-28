@@ -9,6 +9,7 @@
 
 #include "nc_config.h"
 #include "nc_fused_multi.h"
+#include "nc_glp.h"
 
 #define NC_CUDA_CHECK(call)                                                      \
     do {                                                                         \
@@ -363,6 +364,7 @@ struct PrefixCheckpoint {
     int len                         = 0;
     bool mtp_valid                  = false;
     uint32_t numeric_mode_tag       = 0; // Round 3: isolates Track A vs Track B (MX8/QMMA) prefix caches!
+    std::string cv_runtime_digest;       // Hademarus Tier 1: isolates control_vector prefix caches
     uint64_t lru_seq                = 0; // Round 7: global LRU timestamp for cross-slot prefix pool
     std::vector<int> tokens;
     std::vector<ImageSpanKey> image_spans;
@@ -479,6 +481,13 @@ struct SequenceState {
     PrefixCheckpoint prompt_ckpt;
     PrefixCheckpoint gen_ckpt;
     uint64_t last_used_seq  = 0;
+
+    // Hademarus Tier 1: per-slot control-vector runtime state
+    ResolvedControlVector active_cv;
+    int    cv_steer_from_pos = 0;
+    int    cv_gate_pos       = -1;
+    bool   cv_gate_evaluated = false;
+    float* d_gate_scale      = nullptr;
 
     size_t total_state_bytes = 0;
 

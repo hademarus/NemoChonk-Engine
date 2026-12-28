@@ -579,6 +579,51 @@ class TekkenTokenizer:
                             if t not in (think, end, args, call_id)]
         return reasoning, text(content_ids), tool_calls
 
+    def encode_prompt_with_specials(self, text: str, *, add_bos_if_missing: bool = True) -> list[int]:
+        """Encode raw prompt text preserving Tekken v15 control tokens (`<s>`, `[INST]`, `[THINK]`, etc.)."""
+        if not text:
+            return [self.bos_id] if add_bos_if_missing else []
+        special_tokens = (
+            "<s>",
+            "</s>",
+            "[MODEL_SETTINGS]",
+            "[/MODEL_SETTINGS]",
+            "[SYSTEM_PROMPT]",
+            "[/SYSTEM_PROMPT]",
+            "[INST]",
+            "[/INST]",
+            "[THINK]",
+            "[/THINK]",
+            "[TOOL_CALLS]",
+            "[ARGS]",
+            "[CALL_ID]",
+            "[TOOL_RESULTS]",
+            "[/TOOL_RESULTS]",
+        )
+        tok_map: dict[str, int] = {}
+        for st in special_tokens:
+            sid = self.special_id(st)
+            if sid >= 0:
+                tok_map[st] = sid
+        if not tok_map:
+            ids = self.encode_text(text)
+            if add_bos_if_missing and (not ids or ids[0] != self.bos_id):
+                ids = [self.bos_id] + ids
+            return ids
+        pat = re.compile("(" + "|".join(re.escape(k) for k in sorted(tok_map, key=len, reverse=True)) + ")")
+        out: list[int] = []
+        for part in pat.split(text):
+            if not part:
+                continue
+            sid = tok_map.get(part)
+            if sid is not None:
+                out.append(sid)
+            else:
+                out.extend(self.encode_text(part))
+        if add_bos_if_missing and (not out or out[0] != self.bos_id):
+            out = [self.bos_id] + out
+        return out
+
     def encode_text(self, text: str) -> list[int]:
         if self._mc_tok is not None:
             return list(self._mc_tok.instruct_tokenizer.tokenizer.encode(text, bos=False, eos=False))

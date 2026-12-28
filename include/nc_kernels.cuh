@@ -1329,6 +1329,7 @@ void set_moe_prefill_allow_persist_l2(bool allow);
 
 // Model-profile default override for native Blackwell QMMA.SF.16832 MoE prefill (env NC_MOE_PREFILL_QMMA still overrides)
 void set_moe_prefill_qmma_default(bool enable);
+void set_moe_deterministic_mode(bool enable);
 
 // Strictly lossless Track A BF16 MoE persisting-L2 cohort rows default (0 = uncohorted, e.g. 3584 on Flash TP=4)
 void set_moe_prefill_track_a_cohort_default(int rows);

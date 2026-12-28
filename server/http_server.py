@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import hashlib
 import hmac
+import re
+import urllib.parse
 import json
 import os
 import secrets
@@ -621,6 +624,23 @@ class EngineClient:
             raise EngineError(str(reply.get("error") or "score request failed"))
         return reply
 
+    def rpc(self, payload: dict[str, Any], timeout: float = 600.0) -> dict[str, Any]:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            if timeout > 0.0:
+                s.settimeout(timeout)
+            s.connect(self.sock_path)
+            s.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
+            buf = bytearray()
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if b"\n" in chunk:
+                    break
+            line = bytes(buf).split(b"\n", 1)[0].decode("utf-8")
+            return json.loads(line)
+
     def stream_tokens(self, payload: dict[str, Any], keepalive_s: float = 0.0) -> Iterator[dict[str, Any]]:
         ipc_timeout = float(os.environ.get("NC_IPC_TIMEOUT", "600"))
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
@@ -861,6 +881,54 @@ def _sse_error(message: str) -> bytes:
     return f"data: {json.dumps(err)}\n\ndata: [DONE]\n\n".encode("utf-8")
 
 
+_TEKKEN_V15_CHAT_TEMPLATE = (
+    '<s>[MODEL_SETTINGS]{"reasoning_effort": "{{ reasoning_effort | default(\'high\') }}"}[/MODEL_SETTINGS]'
+    '{%- for message in messages -%}'
+    '{%- if message["role"] == "system" -%}[SYSTEM_PROMPT]{{ message["content"] }}[/SYSTEM_PROMPT]'
+    '{%- elif message["role"] == "user" -%}[INST]{{ message["content"] }}[/INST]'
+    '{%- elif message["role"] == "assistant" -%}{{ message["content"] }}</s>'
+    '{%- endif -%}'
+    '{%- endfor -%}'
+    '{%- if enable_thinking is defined and not enable_thinking -%}[THINK][/THINK]{%- endif -%}'
+)
+
+
+def _parse_multipart_cv(content_type: str, raw: bytes) -> tuple[str | None, bytes | None]:
+    """Extract (name, file_bytes) from multipart/form-data without deprecated cgi module."""
+    boundary = None
+    for seg in content_type.split(";"):
+        seg = seg.strip()
+        if seg.lower().startswith("boundary="):
+            boundary = seg.split("=", 1)[1].strip().strip('"')
+            break
+    if not boundary:
+        return None, None
+    delim = ("--" + boundary).encode("utf-8")
+    parts = raw.split(delim)
+    field_name: str | None = None
+    file_bytes: bytes | None = None
+    for part in parts[1:]:
+        if part.startswith(b"--"):
+            break
+        if part.startswith(b"\r\n"):
+            part = part[2:]
+        if b"\r\n\r\n" not in part:
+            continue
+        hdr_raw, body = part.split(b"\r\n\r\n", 1)
+        if body.endswith(b"\r\n"):
+            body = body[:-2]
+        hdr_txt = hdr_raw.decode("utf-8", errors="replace")
+        m_name = re.search(r'name="([^"]+)"', hdr_txt)
+        if not m_name:
+            continue
+        fname = m_name.group(1)
+        if fname == "name":
+            field_name = body.decode("utf-8", errors="replace").strip()
+        elif fname == "file":
+            file_bytes = body
+    return field_name, file_bytes
+
+
 def make_handler(
     client: EngineClient,
     tokenizer: TekkenTokenizer,
@@ -917,6 +985,14 @@ def make_handler(
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+        def _send_bytes(self, code: int, data: bytes, content_type: str = "application/octet-stream") -> None:
+            self.send_response(code)
+            self._cors_headers()
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
         def _check_auth(self) -> bool:
             # Keyless 0.0.0.0:8888 by default; set API_KEY or NC_API_KEY to opt in to Bearer or x-api-key auth.
             expected = os.environ.get("API_KEY") or os.environ.get("NC_API_KEY") or ""
@@ -948,6 +1024,76 @@ def make_handler(
                 if not chunk:
                     break
                 length -= len(chunk)
+
+        def _resolve_request_cv(self, body: dict[str, Any]) -> tuple[str | None, tuple[int, str] | None]:
+            """Resolve Tier 1 §1.4 control_vector precedence & model@alias rules."""
+            req_model = str(body.get("model") or model_name)
+            alias_spec: str | None = None
+            if "@" in req_model:
+                _, alias_spec = req_model.split("@", 1)
+
+            has_cv_key = "control_vector" in body
+            raw_cv = body.get("control_vector")
+            if has_cv_key and raw_cv is None:
+                # Explicit `"control_vector": null` always forces unmodified stock
+                return None, None
+            if has_cv_key and not isinstance(raw_cv, str):
+                return None, (400, "control_vector must be a string or null")
+
+            cv_spec: str | None = None
+            if has_cv_key and isinstance(raw_cv, str):
+                if alias_spec is not None:
+                    if alias_spec == "stock":
+                        return None, (400, "Conflicting model alias '@stock' and non-null control_vector")
+                    if alias_spec != raw_cv:
+                        return None, (400, f"Conflicting model alias '@{alias_spec}' and control_vector '{raw_cv}'")
+                cv_spec = raw_cv
+            elif alias_spec is not None:
+                if alias_spec == "stock":
+                    return None, None
+                cv_spec = alias_spec
+            else:
+                try:
+                    info_cv = client.rpc({"op": "cv_list"}, timeout=5.0)
+                    def_cv = info_cv.get("default_control_vector")
+                    if isinstance(def_cv, str) and def_cv:
+                        cv_spec = def_cv
+                except Exception:
+                    pass
+
+            if not cv_spec:
+                return None, None
+            # Validate preset exists fail-closed before opening SSE stream
+            base_name = cv_spec.split(":", 1)[0]
+            try:
+                cv_info = client.rpc({"op": "cv_list"}, timeout=5.0)
+                known = {str(x.get("name")) for x in (cv_info.get("control_vectors") or [])}
+                if base_name not in known:
+                    return None, (400, f"Unknown control_vector '{base_name}'")
+            except Exception as exc:
+                return None, (500, f"Failed querying control_vector registry: {exc}")
+            return cv_spec, None
+
+        def do_DELETE(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path.startswith("/v1/") and not self._check_auth():
+                return
+            prefix = "/v1/diagnostics/control_vectors/"
+            if path.startswith(prefix):
+                cv_name = urllib.parse.unquote(path[len(prefix):]).strip()
+                if not cv_name:
+                    self._send_json(400, {"error": "Missing control_vector name"})
+                    return
+                try:
+                    res = client.rpc({"op": "cv_delete", "name": cv_name}, timeout=15.0)
+                    if res.get("error"):
+                        self._send_json(int(res.get("status", 404)), {"error": res["error"]})
+                    else:
+                        self._send_json(200, {"deleted": True})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+            self._send_json(404, {"error": "not found"})
 
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
@@ -988,21 +1134,96 @@ def make_handler(
                     max_seq = int(client.health().get("max_seq_len", 1048576))
                 except Exception:
                     pass
-                self._send_json(
-                    200,
+                now_ts = int(time.time())
+                models_list: list[dict[str, Any]] = [
                     {
-                        "object": "list",
-                        "data": [
+                        "id": model_name,
+                        "object": "model",
+                        "created": now_ts,
+                        "owned_by": "mistralai",
+                        "max_model_len": max_seq,
+                    }
+                ]
+                try:
+                    cv_res = client.rpc({"op": "cv_list"}, timeout=5.0)
+                    def_cv = cv_res.get("default_control_vector")
+                    if def_cv:
+                        models_list.append(
                             {
-                                "id": model_name,
+                                "id": f"{model_name}@stock",
                                 "object": "model",
-                                "created": int(time.time()),
+                                "created": now_ts,
                                 "owned_by": "mistralai",
                                 "max_model_len": max_seq,
                             }
-                        ],
-                    },
-                )
+                        )
+                    for cv_ent in cv_res.get("control_vectors") or []:
+                        cname = cv_ent.get("name")
+                        if cname:
+                            models_list.append(
+                                {
+                                    "id": f"{model_name}@{cname}",
+                                    "object": "model",
+                                    "created": now_ts,
+                                    "owned_by": "mistralai",
+                                    "max_model_len": max_seq,
+                                }
+                            )
+                except Exception:
+                    pass
+                self._send_json(200, {"object": "list", "data": models_list})
+            elif path == "/v1/control_vectors":
+                if not self._check_auth():
+                    return
+                try:
+                    res = client.rpc({"op": "cv_list"}, timeout=10.0)
+                    for ent in res.get("control_vectors") or []:
+                        if ent.get("name"):
+                            ent["model_alias"] = f"{model_name}@{ent['name']}"
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+            elif path == "/v1/diagnostics/info":
+                if not self._check_auth():
+                    return
+                try:
+                    info = client.rpc({"op": "diag_info"}, timeout=10.0)
+                    tpl_sha = hashlib.sha256(_TEKKEN_V15_CHAT_TEMPLATE.encode("utf-8")).hexdigest()
+                    self._send_json(
+                        200,
+                        {
+                            "protocol_version": 1,
+                            "engine": info.get("engine", "nemochonk-engine"),
+                            "engine_version": info.get("engine_version", "1.0.0"),
+                            "server": "nemochonk-http",
+                            "model_id": model_name,
+                            "quant_sha256": info.get("quant_sha256", ""),
+                            "quant_spec": info.get("quant_spec", ""),
+                            "num_layers": int(info.get("num_layers", 40)),
+                            "hidden_size": int(info.get("hidden_size", 3072)),
+                            "num_streams": int(info.get("num_streams", 3)),
+                            "kv_cache_quant": info.get("kv_cache_quant", "fp8"),
+                            "context_length": int(info.get("context_length", 524288)),
+                            "supported_sites": info.get(
+                                "supported_sites",
+                                [
+                                    "residual_stream_post_layer",
+                                    "attn_out_pre_residual",
+                                    "ffn_out_pre_residual",
+                                    "router_logits",
+                                ],
+                            ),
+                            "supported_stream_modes": info.get(
+                                "supported_stream_modes",
+                                ["concat", "mean", "per_stream", "single"],
+                            ),
+                            "chat_template_sha256": tpl_sha,
+                            "chat_template": _TEKKEN_V15_CHAT_TEMPLATE,
+                            "reasoning_tags": ["[THINK]", "[/THINK]"],
+                        },
+                    )
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
             else:
                 self._send_json(404, {"error": "not found"})
 
@@ -1010,7 +1231,17 @@ def make_handler(
             path = self.path.split("?", 1)[0]
             if (path.startswith("/v1/") or path == "/tokenize") and not self._check_auth():
                 return
-            if path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/tokenize", "/v1/tokenize"):
+            allowed_post = (
+                "/v1/chat/completions",
+                "/v1/completions",
+                "/v1/messages",
+                "/tokenize",
+                "/v1/tokenize",
+                "/v1/diagnostics/control_vectors",
+                "/v1/diagnostics/capture",
+                "/v1/diagnostics/logprobs",
+            )
+            if path not in allowed_post:
                 # before the body is read: a caller probing an endpoint (POST /internal/persist with no body) gets
                 # 404, where the JSON check answered 400. The unread body would be the next request on this
                 # keep-alive connection, so it closes
@@ -1029,8 +1260,11 @@ def make_handler(
             if length > max_body:
                 self._send_json(413, {"error": f"request body too large (max {max_body} bytes)"})
                 return
+            raw = self.rfile.read(length)
+            if path == "/v1/diagnostics/control_vectors":
+                self._handle_register_cv(raw)
+                return
             try:
-                raw = self.rfile.read(length)
                 body = json.loads(raw.decode("utf-8"))
             except Exception as exc:
                 self._send_json(400, {"error": f"invalid JSON: {exc}"})
@@ -1038,13 +1272,16 @@ def make_handler(
             if not isinstance(body, dict):
                 self._send_json(400, {"error": "JSON body must be an object"})
                 return
-
             if path == "/v1/chat/completions":
                 self._handle_chat(body)
             elif path == "/v1/messages":
                 self._handle_anthropic_messages(body)
             elif path in ("/tokenize", "/v1/tokenize"):
                 self._handle_tokenize(body)
+            elif path == "/v1/diagnostics/capture":
+                self._handle_diag_capture(body)
+            elif path == "/v1/diagnostics/logprobs":
+                self._handle_diag_logprobs(body)
             else:
                 self._handle_completion(body)
 
@@ -1253,6 +1490,12 @@ def make_handler(
                 pred_text = _extract_prediction_text(body.get("prediction"))
                 if pred_text:
                     req["prediction_ids"] = tokenizer.encode_text(pred_text)
+                cv_spec, cv_err = self._resolve_request_cv(body)
+                if cv_err is not None:
+                    self._send_json(cv_err[0], {"error": {"message": cv_err[1], "type": "invalid_request_error"}})
+                    return
+                if cv_spec:
+                    req["control_vector"] = cv_spec
 
                 req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
                 created = int(time.time())
@@ -1571,6 +1814,8 @@ def make_handler(
                     "total_tokens": p_toks + g_toks,
                     "prompt_tokens_details": {"cached_tokens": c_toks},
                     "completion_tokens_details": {"reasoning_tokens": stats.get("reasoning_tokens", 0)},
+                    "draft_accepted_tokens": int(stats.get("mtp_accepted", 0)) + int(stats.get("copy_draft_accepted", 0)),
+                    "draft_proposed_tokens": int(stats.get("mtp_drafted", 0)) + int(stats.get("copy_draft_proposed", 0)),
                 }
                 if forced and body.get("stream", False):
                     base = {"id": req_id, "object": "chat.completion.chunk", "created": created, "model": model_name}
@@ -2214,6 +2459,280 @@ def make_handler(
                     except OSError:
                         pass
 
+        def _handle_register_cv(self, raw: bytes) -> None:
+            ct = self.headers.get("Content-Type", "")
+            cv_name: str | None = None
+            file_bytes: bytes | None = None
+            if "multipart/form-data" in ct.lower():
+                cv_name, file_bytes = _parse_multipart_cv(ct, raw)
+            else:
+                parsed = urllib.parse.urlsplit(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                cv_name = (
+                    (qs.get("name") or [None])[0]
+                    or self.headers.get("X-Control-Vector-Name")
+                    or self.headers.get("x-control-vector-name")
+                )
+                file_bytes = raw
+            if not cv_name or not cv_name.strip():
+                self._send_json(400, {"error": "Missing control_vector name (?name= or X-Control-Vector-Name or multipart 'name')"})
+                return
+            if not file_bytes:
+                self._send_json(400, {"error": "Empty control_vector file payload"})
+                return
+            tmp_path = f"/dev/shm/nc_cv_{uuid.uuid4().hex}.glp"
+            try:
+                with open(tmp_path, "wb") as f:
+                    f.write(file_bytes)
+                res = client.rpc({"op": "cv_register", "name": cv_name.strip(), "path": tmp_path}, timeout=30.0)
+                if res.get("error"):
+                    self._send_json(int(res.get("status", 400)), {"error": res["error"]})
+                else:
+                    self._send_json(200, res)
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+            finally:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+        def _handle_diag_capture(self, body: dict[str, Any]) -> None:
+            prompts_raw = body.get("prompts")
+            if not isinstance(prompts_raw, list) or not prompts_raw:
+                self._send_json(400, {"error": "'prompts' must be a non-empty list"})
+                return
+            tokenized = bool(body.get("tokenized", False))
+            sites = body.get("sites") or ["residual_stream_post_layer"]
+            if not isinstance(sites, list) or not all(isinstance(s, str) for s in sites):
+                self._send_json(400, {"error": "'sites' must be a list of strings"})
+                return
+            layers_raw = body.get("layers")
+            layers: list[int] = []
+            if layers_raw is not None:
+                if not isinstance(layers_raw, list) or not all(isinstance(x, int) for x in layers_raw):
+                    self._send_json(400, {"error": "'layers' must be null or a list of integers"})
+                    return
+                layers = [int(x) for x in layers_raw]
+            stream_mode = str(body.get("stream_mode") or "concat")
+            if stream_mode not in ("concat", "mean", "per_stream", "single"):
+                self._send_json(400, {"error": f"Unknown stream_mode '{stream_mode}'"})
+                return
+            position = body.get("position", "last_prompt_token")
+            cv_raw = body.get("control_vector")
+            if cv_raw is not None and not isinstance(cv_raw, str):
+                self._send_json(400, {"error": "control_vector must be string or null"})
+                return
+            cv_spec = cv_raw if isinstance(cv_raw, str) and cv_raw else ""
+
+            prompt_ids_list: list[list[int]] = []
+            for p_item in prompts_raw:
+                if tokenized:
+                    try:
+                        ids = json.loads(p_item) if isinstance(p_item, str) else list(p_item)
+                        ids = [int(x) for x in ids]
+                    except Exception as exc:
+                        self._send_json(400, {"error": f"Invalid tokenized prompt: {exc}"})
+                        return
+                else:
+                    if not isinstance(p_item, str):
+                        self._send_json(400, {"error": "Non-tokenized prompts must be strings"})
+                        return
+                    ids = tokenizer.encode_prompt_with_specials(p_item, add_bos_if_missing=True)
+                if not ids:
+                    self._send_json(400, {"error": "Empty tokenized prompt"})
+                    return
+                prompt_ids_list.append(ids)
+
+            # Optional `after_think`: generate until closing [/THINK] (or </think>) and capture next token
+            if position == "after_think":
+                max_think = int(body.get("max_think_tokens", 1400))
+                close_think_id = tokenizer.special_id("[/THINK]")
+                new_prompts: list[list[int]] = []
+                for ids in prompt_ids_list:
+                    greq: dict[str, Any] = {
+                        "prompt_ids": ids,
+                        "temperature": 0.0,
+                        "top_p": 1.0,
+                        "min_p": 0.0,
+                        "max_tokens": max(1, max_think),
+                        "seed": 42,
+                        "stop_ids": [tokenizer.eos_id] + ([close_think_id] if close_think_id >= 0 else []),
+                    }
+                    if cv_spec:
+                        greq["control_vector"] = cv_spec
+                    gen_t: list[int] = []
+                    for ev in client.stream_tokens(greq):
+                        if "token" in ev:
+                            tid = int(ev["token"])
+                            if tid != tokenizer.eos_id:
+                                gen_t.append(tid)
+                            if close_think_id >= 0 and tid == close_think_id:
+                                break
+                    new_prompts.append(ids + gen_t)
+                prompt_ids_list = new_prompts
+
+            positions_per_prompt: list[list[int]] = []
+            squeeze_pos = True
+            pos_str = str(position)
+            for ids in prompt_ids_list:
+                n = len(ids)
+                if position in ("last_prompt_token", "last", "after_think"):
+                    positions_per_prompt.append([n - 1])
+                    squeeze_pos = True
+                elif isinstance(position, int) and not isinstance(position, bool):
+                    idx = position if position >= 0 else n + position
+                    idx = max(0, min(n - 1, idx))
+                    positions_per_prompt.append([idx])
+                    squeeze_pos = True
+                elif position == "all":
+                    positions_per_prompt.append(list(range(n)))
+                    squeeze_pos = False
+                elif isinstance(position, str) and position.startswith("sample_"):
+                    try:
+                        k_samp = max(1, int(position.split("_", 1)[1]))
+                    except ValueError:
+                        self._send_json(400, {"error": f"Invalid position '{position}'"})
+                        return
+                    m = min(k_samp, n)
+                    if m == 1:
+                        idxs = [n - 1]
+                    else:
+                        idxs = [int(round(i * (n - 1) / float(m - 1))) for i in range(m)]
+                    positions_per_prompt.append(idxs)
+                    squeeze_pos = False
+                else:
+                    self._send_json(400, {"error": f"Unsupported position '{position}'"})
+                    return
+
+            out_path = f"/dev/shm/nc_cap_{uuid.uuid4().hex}.safetensors"
+            try:
+                res = client.rpc(
+                    {
+                        "op": "diag_capture",
+                        "prompts": prompt_ids_list,
+                        "layers": layers,
+                        "sites": sites,
+                        "positions": positions_per_prompt,
+                        "squeeze_pos": 1 if squeeze_pos else 0,
+                        "stream_mode": stream_mode,
+                        "position_str": pos_str,
+                        "out_path": out_path,
+                        "control_vector": cv_spec,
+                    },
+                    timeout=600.0,
+                )
+                if res.get("error"):
+                    self._send_json(int(res.get("status", 400)), {"error": res["error"]})
+                    return
+                with open(out_path, "rb") as f:
+                    payload = f.read()
+                self._send_bytes(200, payload, "application/octet-stream")
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+            finally:
+                try:
+                    os.unlink(out_path)
+                except OSError:
+                    pass
+
+        def _handle_diag_logprobs(self, body: dict[str, Any]) -> None:
+            prompt = body.get("prompt")
+            if not isinstance(prompt, str) or not prompt:
+                self._send_json(400, {"error": "'prompt' must be a non-empty string"})
+                return
+            continuation = body.get("continuation")
+            if continuation is not None and not isinstance(continuation, str):
+                self._send_json(400, {"error": "'continuation' must be string or null"})
+                return
+            top_k = max(1, int(body.get("top_k", 64)))
+            max_positions = max(1, int(body.get("max_positions", 50)))
+            include_prompt_nll = bool(body.get("include_prompt_nll", False))
+            cv_raw = body.get("control_vector")
+            if cv_raw is not None and not isinstance(cv_raw, str):
+                self._send_json(400, {"error": "control_vector must be string or null"})
+                return
+            cv_spec = cv_raw if isinstance(cv_raw, str) and cv_raw else ""
+
+            target_token_ids: list[list[int]] = []
+            raw_tids = body.get("target_token_ids")
+            if raw_tids is not None:
+                if not isinstance(raw_tids, list):
+                    self._send_json(400, {"error": "'target_token_ids' must be a list of int lists"})
+                    return
+                for row in raw_tids:
+                    if not isinstance(row, list):
+                        self._send_json(400, {"error": "'target_token_ids' rows must be lists"})
+                        return
+                    target_token_ids.append([int(x) for x in row])
+
+            prompt_ids = tokenizer.encode_prompt_with_specials(prompt, add_bos_if_missing=True)
+            if not prompt_ids:
+                self._send_json(400, {"error": "Empty tokenized prompt"})
+                return
+
+            cont_ids = (
+                tokenizer.encode_prompt_with_specials(continuation, add_bos_if_missing=False)
+                if continuation
+                else []
+            )
+
+            # Exact Protocol §2.4 position indexing & GLP v5 decode_only boundary
+            if cont_ids:
+                n_score = min(len(cont_ids), max_positions)
+                full_ids = prompt_ids + cont_ids[:n_score]
+                p_len = len(prompt_ids)
+                scored_positions = [p_len - 1 + i for i in range(n_score)]
+                scored_token_ids = [cont_ids[i] for i in range(n_score)]
+                gate_pos = p_len - 1
+                steer_from_pos = p_len - 1
+            elif include_prompt_nll:
+                full_ids = prompt_ids
+                seq_len = len(full_ids)
+                if seq_len == 1:
+                    scored_positions = [0]
+                    scored_token_ids = [-1]
+                    gate_pos = 0
+                    steer_from_pos = 0
+                else:
+                    n_score = min(seq_len - 1, max_positions)
+                    start_tok = seq_len - n_score
+                    scored_positions = [start_tok - 1 + i for i in range(n_score)]
+                    scored_token_ids = [full_ids[start_tok + i] for i in range(n_score)]
+                    gate_pos = seq_len - 1
+                    # Whole-sequence NLL without prompt/continuation split -> steer_from_pos = 0 (GLP.md §v5)
+                    steer_from_pos = 0
+            else:
+                full_ids = prompt_ids
+                seq_len = len(full_ids)
+                scored_positions = [seq_len - 1]
+                scored_token_ids = [-1]
+                gate_pos = seq_len - 1
+                steer_from_pos = seq_len - 1
+
+            try:
+                res = client.rpc(
+                    {
+                        "op": "diag_logprobs",
+                        "full_ids": full_ids,
+                        "prompt_len": len(prompt_ids),
+                        "scored_positions": scored_positions,
+                        "scored_token_ids": scored_token_ids,
+                        "top_k": top_k,
+                        "target_token_ids": target_token_ids,
+                        "gate_pos": gate_pos,
+                        "steer_from_pos": steer_from_pos,
+                        "control_vector": cv_spec,
+                    },
+                    timeout=600.0,
+                )
+                if res.get("error"):
+                    self._send_json(int(res.get("status", 400)), {"error": res["error"]})
+                else:
+                    self._send_json(200, res)
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+
         def _handle_tokenize(self, body: dict[str, Any]) -> None:
             try:
                 add_special = body.get("add_special_tokens", True)
@@ -2252,6 +2771,10 @@ def make_handler(
         def _handle_completion(self, body: dict[str, Any]) -> None:
             sse_open = False
             try:
+                cv_spec, cv_err = self._resolve_request_cv(body)
+                if cv_err is not None:
+                    self._send_json(cv_err[0], {"error": {"message": cv_err[1], "type": "invalid_request_error"}})
+                    return
                 raw_prompt = body.get("prompt", "")
                 if isinstance(raw_prompt, list) and len(raw_prompt) == 1 and isinstance(raw_prompt[0], (str, list)):
                     raw_prompt = raw_prompt[0]
@@ -2260,9 +2783,11 @@ def make_handler(
                     self._send_json(400, {"error": "add_special_tokens must be a boolean"})
                     return
                 if isinstance(raw_prompt, str):
-                    add_special = True if raw_add_special is None else raw_add_special
-                    encoded = tokenizer.encode_text(raw_prompt)
-                    prompt_ids = ([tokenizer.bos_id] + encoded) if add_special else encoded
+                    if raw_add_special is None:
+                        prompt_ids = tokenizer.encode_prompt_with_specials(raw_prompt, add_bos_if_missing=True)
+                    else:
+                        encoded = tokenizer.encode_text(raw_prompt)
+                        prompt_ids = ([tokenizer.bos_id] + encoded) if raw_add_special else encoded
                 elif isinstance(raw_prompt, list) and all(type(t) is int and t >= 0 for t in raw_prompt):
                     prompt_ids = list(raw_prompt)
                     if raw_add_special is True and (not prompt_ids or prompt_ids[0] != tokenizer.bos_id):
@@ -2323,6 +2848,13 @@ def make_handler(
                 stop_seqs = _normalize_stop_sequences(body.get("stop"))
                 ignore_eos = bool(body.get("ignore_eos", False))
                 stop_ids = [] if ignore_eos else [tokenizer.eos_id]
+                for ss in stop_seqs:
+                    try:
+                        sid = tokenizer.special_id(ss)
+                    except Exception:
+                        sid = -1
+                    if sid >= 0 and sid not in stop_ids:
+                        stop_ids.append(sid)
 
                 if want_score:
                     if len(prompt_ids) < 2:
@@ -2390,7 +2922,7 @@ def make_handler(
                     )
                     return
 
-                req = {
+                req: dict[str, Any] = {
                     "prompt_ids": prompt_ids,
                     "temperature": _num(body, "temperature", 1.0),
                     "top_p": _num(body, "top_p", 1.0),
@@ -2399,6 +2931,8 @@ def make_handler(
                     "seed": _seed(body),
                     "stop_ids": stop_ids,
                 }
+                if cv_spec:
+                    req["control_vector"] = cv_spec
                 cmpl_id = f"cmpl-{uuid.uuid4().hex[:16]}"
                 created = int(time.time())
 
@@ -2453,7 +2987,8 @@ def make_handler(
                             continue
                         if "error" in ev:
                             if not sse_open:
-                                self._send_json(500, {"error": {"message": str(ev["error"]), "type": "server_error"}})
+                                status = int(ev.get("status", 500 if "status" not in ev else 400))
+                                self._send_json(status, {"error": {"message": str(ev["error"]), "type": "server_error" if status >= 500 else "invalid_request_error"}})
                                 return
                             raise EngineError(str(ev["error"]))
                         if "token" in ev:
@@ -2522,6 +3057,8 @@ def make_handler(
                             "completion_tokens": g_toks,
                             "total_tokens": p_toks + g_toks,
                             "prompt_tokens_details": {"cached_tokens": c_toks},
+                            "draft_accepted_tokens": int(stats.get("mtp_accepted", 0)) + int(stats.get("copy_draft_accepted", 0)),
+                            "draft_proposed_tokens": int(stats.get("mtp_drafted", 0)) + int(stats.get("copy_draft_proposed", 0)),
                         }
                         _emit_chunk("", reason=reason, usage=usage)
                         _write_sse(b"data: [DONE]\n\n")
@@ -2530,27 +3067,41 @@ def make_handler(
                 gen_ids: list[int] = []
                 stats = {}
                 last_token: int | None = None
+                stopped_by_seq = False
                 for ev in client.stream_tokens(req):
-                    if "error" in ev:
-                        self._send_json(500, {"error": {"message": str(ev["error"]), "type": "server_error"}})
+                    if ev.get("error"):
+                        status = int(ev.get("status", 500 if "status" not in ev else 400))
+                        self._send_json(status, {"error": {"message": str(ev["error"]), "type": "server_error" if status >= 500 else "invalid_request_error"}})
                         return
                     if "token" in ev:
                         last_token = int(ev["token"])
-                        if last_token not in stop_ids:
-                            gen_ids.append(last_token)
+                        if last_token in stop_ids:
+                            stopped_by_seq = True
+                            break
+                        gen_ids.append(last_token)
+                        if stop_seqs:
+                            cur_txt = tokenizer.decode_ids(gen_ids, skip_special=False)
+                            for ss in stop_seqs:
+                                if ss in cur_txt:
+                                    stopped_by_seq = True
+                                    break
+                            if stopped_by_seq:
+                                break
                     elif ev.get("done"):
                         stats = ev
-                text = tokenizer.decode_ids(gen_ids, skip_special=True)
-                stopped_by_seq = False
+                text = tokenizer.decode_ids(gen_ids, skip_special=False)
+                if text.endswith("</s>"):
+                    text = text[:-4]
                 if stop_seqs and text:
                     text, matched = _find_stop_sequence(text, stop_seqs)
-                    stopped_by_seq = matched is not None
+                    if matched is not None:
+                        stopped_by_seq = True
                 p_toks = stats.get("prompt_tokens", len(prompt_ids))
                 c_toks = stats.get("cached_tokens", 0)
                 g_toks = stats.get("generated_tokens", len(gen_ids))
                 reason = (
                     "length"
-                    if not stopped_by_seq and g_toks >= max_toks and last_token not in stop_ids
+                    if (not stopped_by_seq and g_toks >= max_toks and last_token != 2 and last_token not in stop_ids)
                     else "stop"
                 )
                 self._send_json(
@@ -2566,6 +3117,8 @@ def make_handler(
                             "completion_tokens": g_toks,
                             "total_tokens": p_toks + g_toks,
                             "prompt_tokens_details": {"cached_tokens": c_toks},
+                            "draft_accepted_tokens": int(stats.get("mtp_accepted", 0)) + int(stats.get("copy_draft_accepted", 0)),
+                            "draft_proposed_tokens": int(stats.get("mtp_drafted", 0)) + int(stats.get("copy_draft_proposed", 0)),
                         },
                     },
                 )

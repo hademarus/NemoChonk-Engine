@@ -97,16 +97,135 @@ double extract_json_num(const std::string& line, const std::string& key, double 
     return std::strtod(line.c_str() + p + 1, nullptr);
 }
 
+std::string json_esc(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) { char b[8]; std::snprintf(b, sizeof(b), "\\u%04x", c); out += b; }
+                else out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+
 std::vector<int> extract_json_int_array(const std::string& line, const std::string& key) {
     std::vector<int> out;
     std::string pat = "\"" + key + "\"";
     auto p = line.find(pat);
     if (p == std::string::npos) return out;
-    p = line.find('[', p + pat.size());
+    p = line.find(':', p + pat.size());
     if (p == std::string::npos) return out;
+    while (++p < line.size() && (line[p] == ' ' || line[p] == '\t')) {}
+    if (p >= line.size() || line[p] != '[') return out;
     auto e = line.find(']', p + 1);
     if (e == std::string::npos) return out;
     return parse_int_list(line.substr(p + 1, e - p - 1));
+}
+
+std::vector<std::string> extract_json_str_array(const std::string& line, const std::string& key) {
+    std::vector<std::string> out;
+    std::string pat = "\"" + key + "\"";
+    auto p = line.find(pat);
+    if (p == std::string::npos) return out;
+    p = line.find(':', p + pat.size());
+    if (p == std::string::npos) return out;
+    while (++p < line.size() && (line[p] == ' ' || line[p] == '\t')) {}
+    if (p >= line.size() || line[p] != '[') return out;
+    auto e = line.find(']', p + 1);
+    if (e == std::string::npos) return out;
+    size_t pos = p + 1;
+    while (pos < e) {
+        auto q1 = line.find('"', pos);
+        if (q1 == std::string::npos || q1 >= e) break;
+        auto q2 = line.find('"', q1 + 1);
+        if (q2 == std::string::npos || q2 > e) break;
+        out.push_back(line.substr(q1 + 1, q2 - q1 - 1));
+        pos = q2 + 1;
+    }
+    return out;
+}
+
+std::vector<std::vector<int>> extract_json_2d_int_array(const std::string& line, const std::string& key) {
+    std::vector<std::vector<int>> out;
+    std::string pat = "\"" + key + "\"";
+    auto p = line.find(pat);
+    if (p == std::string::npos) return out;
+    p = line.find(':', p + pat.size());
+    if (p == std::string::npos) return out;
+    while (++p < line.size() && (line[p] == ' ' || line[p] == '\t')) {}
+    if (p >= line.size() || line[p] != '[') return out;
+    int depth = 0;
+    size_t inner_start = std::string::npos;
+    for (size_t i = p; i < line.size(); ++i) {
+        if (line[i] == '[') {
+            ++depth;
+            if (depth == 2) inner_start = i + 1;
+        } else if (line[i] == ']') {
+            if (depth == 2 && inner_start != std::string::npos) {
+                out.push_back(parse_int_list(line.substr(inner_start, i - inner_start)));
+                inner_start = std::string::npos;
+            }
+            --depth;
+            if (depth == 0) break;
+        }
+    }
+    return out;
+}
+
+std::string extract_json_str_strict(const std::string& line, const std::string& key) {
+    std::string pat = "\"" + key + "\"";
+    auto p = line.find(pat);
+    if (p == std::string::npos) return "";
+    p = line.find(':', p + pat.size());
+    if (p == std::string::npos) return "";
+    while (++p < line.size() && (line[p] == ' ' || line[p] == '\t')) {}
+    if (p >= line.size() || line[p] != '"') return "";
+    std::string out;
+    for (size_t i = p + 1; i < line.size(); ++i) {
+        if (line[i] == '\\' && i + 1 < line.size()) { out.push_back(line[++i]); }
+        else if (line[i] == '"') return out;
+        else out.push_back(line[i]);
+    }
+    return "";
+}
+
+nc::GlpStreamConvention parse_stream_mode(const std::string& s) {
+    if (s == "single")     return nc::GlpStreamConvention::SINGLE;
+    if (s == "mean")       return nc::GlpStreamConvention::MEAN;
+    if (s == "per_stream") return nc::GlpStreamConvention::PER_STREAM;
+    return nc::GlpStreamConvention::CONCAT;
+}
+
+std::string format_cv_entry_json(const nc::GlpControlVector& cv) {
+    std::ostringstream os;
+    os << "{\"name\":\"" << json_esc(cv.name)
+       << "\",\"layout\":\"" << json_esc(cv.layout)
+       << "\",\"mode\":\"" << (cv.mode == nc::GlpMode::PROJECT ? "project" : "add")
+       << "\",\"spec_version\":" << cv.spec_version
+       << ",\"rank\":" << cv.rank
+       << ",\"hook_point\":\"" << json_esc(cv.hook_point)
+       << "\",\"alpha_default\":" << cv.alpha_default
+       << ",\"layers\":[";
+    for (size_t i = 0; i < cv.sorted_layers.size(); ++i) {
+        if (i) os << ",";
+        os << cv.sorted_layers[i];
+    }
+    os << "],\"content_sha256\":\"" << json_esc(cv.content_sha256)
+       << "\",\"runtime_digest\":\"" << json_esc(cv.runtime_digest)
+       << "\",\"provenance_warnings\":[";
+    for (size_t i = 0; i < cv.provenance_warnings.size(); ++i) {
+        if (i) os << ",";
+        os << "\"" << json_esc(cv.provenance_warnings[i]) << "\"";
+    }
+    os << "]}";
+    return os.str();
 }
 
 // The request's images, in order. False when one of them cannot be read: the prompt still holds its [IMG] tokens,
@@ -488,6 +607,149 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                     return;
                 }
 
+                const std::string op = extract_json_str_strict(req, "op");
+                if (op == "diag_info") {
+                    const auto& cfg = engine.weights().cfg;
+                    const std::string def_cv = engine.cv_registry().default_name();
+                    std::ostringstream os;
+                    os << "{\"engine\":\"nemochonk-engine\",\"engine_version\":\"1.0.0\""
+                       << ",\"quant_sha256\":\"" << json_esc(engine.model_quant_sha256()) << "\""
+                       << ",\"quant_spec\":\"" << json_esc(engine.model_quant_spec()) << "\""
+                       << ",\"num_layers\":" << static_cast<int>(engine.weights().blocks.size())
+                       << ",\"hidden_size\":" << cfg.dim
+                       << ",\"num_streams\":" << cfg.num_residual_streams
+                       << ",\"vocab_size\":" << cfg.vocab_size
+                       << ",\"kv_cache_quant\":\"" << json_esc(engine.model_kv_quant()) << "\""
+                       << ",\"context_length\":" << engine.weights().rt.max_seq_len
+                       << ",\"supported_sites\":[\"residual_stream_post_layer\",\"attn_out_pre_residual\",\"ffn_out_pre_residual\",\"router_logits\"]"
+                       << ",\"supported_stream_modes\":[\"concat\",\"mean\",\"per_stream\",\"single\"]"
+                       << ",\"default_control_vector\":" << (def_cv.empty() ? "null" : ("\"" + json_esc(def_cv) + "\""))
+                       << "}\n";
+                    send_all(cli, os.str());
+                    close(cli);
+                    return;
+                }
+                if (op == "cv_list") {
+                    const std::string def_cv = engine.cv_registry().default_name();
+                    auto all = engine.cv_registry().list_all();
+                    std::ostringstream os;
+                    os << "{\"default_control_vector\":" << (def_cv.empty() ? "null" : ("\"" + json_esc(def_cv) + "\""))
+                       << ",\"control_vectors\":[";
+                    for (size_t i = 0; i < all.size(); ++i) {
+                        if (i) os << ",";
+                        os << format_cv_entry_json(*all[i]);
+                    }
+                    os << "]}\n";
+                    send_all(cli, os.str());
+                    close(cli);
+                    return;
+                }
+                if (op == "cv_register") {
+                    std::string cv_name = extract_json_str_strict(req, "name");
+                    std::string cv_path = extract_json_str_strict(req, "path");
+                    std::shared_ptr<const nc::GlpControlVector> loaded;
+                    std::string err;
+                    const auto& cfg = engine.weights().cfg;
+                    bool ok = engine.cv_registry().register_from_file(
+                        cv_name, cv_path,
+                        static_cast<int>(engine.weights().blocks.size()),
+                        cfg.dim, cfg.num_residual_streams,
+                        engine.model_quant_sha256(), engine.model_kv_quant(),
+                        loaded, err);
+                    if (!ok) {
+                        send_all(cli, "{\"error\":\"" + json_esc(err) + "\",\"status\":400}\n");
+                    } else {
+                        std::ostringstream os;
+                        os << "{\"name\":\"" << json_esc(loaded->name)
+                           << "\",\"content_sha256\":\"" << json_esc(loaded->content_sha256)
+                           << "\",\"runtime_digest\":\"" << json_esc(loaded->runtime_digest)
+                           << "\",\"layers\":[";
+                        for (size_t i = 0; i < loaded->sorted_layers.size(); ++i) {
+                            if (i) os << ",";
+                            os << loaded->sorted_layers[i];
+                        }
+                        os << "],\"cache_isolated\":true,\"provenance_warnings\":[";
+                        for (size_t i = 0; i < loaded->provenance_warnings.size(); ++i) {
+                            if (i) os << ",";
+                            os << "\"" << json_esc(loaded->provenance_warnings[i]) << "\"";
+                        }
+                        os << "]}\n";
+                        send_all(cli, os.str());
+                    }
+                    close(cli);
+                    return;
+                }
+                if (op == "cv_delete") {
+                    std::string cv_name = extract_json_str_strict(req, "name");
+                    if (engine.cv_registry().remove(cv_name)) {
+                        send_all(cli, "{\"deleted\":true}\n");
+                    } else {
+                        send_all(cli, "{\"error\":\"Unknown control_vector\",\"status\":404}\n");
+                    }
+                    close(cli);
+                    return;
+                }
+                if (op == "diag_capture") {
+                    auto prompts_2d   = extract_json_2d_int_array(req, "prompts");
+                    auto layers       = extract_json_int_array(req, "layers");
+                    auto sites        = extract_json_str_array(req, "sites");
+                    auto pos_2d       = extract_json_2d_int_array(req, "positions");
+                    bool squeeze_pos  = (extract_json_num(req, "squeeze_pos", 1) != 0);
+                    std::string sm_s  = extract_json_str_strict(req, "stream_mode");
+                    std::string p_str = extract_json_str_strict(req, "position_str");
+                    std::string outp  = extract_json_str_strict(req, "out_path");
+                    std::string cv_sp = extract_json_str_strict(req, "control_vector");
+                    nc::ResolvedControlVector rcv;
+                    std::string err;
+                    if (!cv_sp.empty() && !engine.cv_registry().resolve(cv_sp, rcv, err)) {
+                        send_all(cli, "{\"error\":\"" + json_esc(err) + "\",\"status\":400}\n");
+                        close(cli);
+                        return;
+                    }
+                    double ms = 0.0;
+                    bool ok = engine.execute_diag_capture(
+                        prompts_2d, layers, sites, pos_2d, squeeze_pos,
+                        parse_stream_mode(sm_s), rcv, outp, p_str, sm_s, ms, err);
+                    if (!ok) {
+                        send_all(cli, "{\"error\":\"" + json_esc(err) + "\",\"status\":400}\n");
+                    } else {
+                        std::ostringstream os;
+                        os << "{\"ok\":true,\"path\":\"" << json_esc(outp) << "\",\"elapsed_ms\":" << ms << "}\n";
+                        send_all(cli, os.str());
+                    }
+                    close(cli);
+                    return;
+                }
+                if (op == "diag_logprobs") {
+                    auto full_ids   = extract_json_int_array(req, "full_ids");
+                    int prompt_len  = static_cast<int>(extract_json_num(req, "prompt_len", 0));
+                    auto s_pos      = extract_json_int_array(req, "scored_positions");
+                    auto s_toks     = extract_json_int_array(req, "scored_token_ids");
+                    int top_k       = static_cast<int>(extract_json_num(req, "top_k", 64));
+                    auto tgt_2d     = extract_json_2d_int_array(req, "target_token_ids");
+                    int gate_pos    = static_cast<int>(extract_json_num(req, "gate_pos", -1));
+                    int steer_from  = static_cast<int>(extract_json_num(req, "steer_from_pos", 0));
+                    std::string cv_sp = extract_json_str_strict(req, "control_vector");
+                    nc::ResolvedControlVector rcv;
+                    std::string err;
+                    if (!cv_sp.empty() && !engine.cv_registry().resolve(cv_sp, rcv, err)) {
+                        send_all(cli, "{\"error\":\"" + json_esc(err) + "\",\"status\":400}\n");
+                        close(cli);
+                        return;
+                    }
+                    std::string json_out;
+                    bool ok = engine.execute_diag_logprobs(
+                        full_ids, prompt_len, s_pos, s_toks, top_k, tgt_2d,
+                        rcv, gate_pos, steer_from, json_out, err);
+                    if (!ok) {
+                        send_all(cli, "{\"error\":\"" + json_esc(err) + "\",\"status\":400}\n");
+                    } else {
+                        send_all(cli, json_out + "\n");
+                    }
+                    close(cli);
+                    return;
+                }
+
                 if (req.find("\"health\"") != std::string::npos) {
                     auto m = engine.metrics_snapshot();
                     std::ostringstream os;
@@ -602,6 +864,15 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                     }
                     if (!valid) {
                         send_all(cli, "{\"error\":\"invalid tool_header_ids\"}\n");
+                        close(cli);
+                        return;
+                    }
+                }
+                {
+                    std::string cv_sp = extract_json_str_strict(req, "control_vector");
+                    std::string cv_err;
+                    if (!cv_sp.empty() && !engine.cv_registry().resolve(cv_sp, creq.control_vector, cv_err)) {
+                        send_all(cli, "{\"error\":\"" + json_esc(cv_err) + "\",\"status\":400}\n");
                         close(cli);
                         return;
                     }
@@ -763,6 +1034,8 @@ int main(int argc, char** argv) {
     nc::SamplingParams sp;
     std::string sock_path;
     std::string prompt_csv;
+    std::vector<std::pair<std::string, std::string>> cli_control_vectors;
+    std::string cli_default_cv;
     bool run_bench = false;
     int bench_prompt_len = 2048;
 
@@ -797,6 +1070,17 @@ int main(int argc, char** argv) {
         else if (a == "--mtp")            rt.mtp_steps = std::stoi(next_arg());
         else if (a == "--no-overlap")     rt.enable_shortcut_overlap = false;
         else if (a == "--serve-socket")   sock_path = next_arg();
+        else if (a == "--control-vector") {
+            std::string spec = next_arg();
+            auto eq = spec.find('=');
+            if (eq == std::string::npos || eq == 0 || eq + 1 >= spec.size()) {
+                std::fprintf(stderr, "Invalid --control-vector (expected NAME=PATH): %s\n", spec.c_str());
+                return 1;
+            }
+            cli_control_vectors.emplace_back(spec.substr(0, eq), spec.substr(eq + 1));
+        } else if (a == "--default-control-vector") {
+            cli_default_cv = next_arg();
+        }
         else if (a == "--prompt-ids")     prompt_csv = next_arg();
         else if (a == "--max-tokens")     sp.max_tokens = std::stoi(next_arg());
         else if (a == "--temperature")    sp.temperature = std::stof(next_arg());
@@ -821,6 +1105,44 @@ int main(int argc, char** argv) {
     if (!engine.init(rt)) {
         std::fprintf(stderr, "[error] Engine initialization failed.\n");
         return 1;
+    }
+
+    if (const char* env_cvs = std::getenv("NC_CONTROL_VECTORS")) {
+        std::stringstream ss(env_cvs);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            auto eq = item.find('=');
+            if (eq != std::string::npos && eq > 0 && eq + 1 < item.size()) {
+                cli_control_vectors.emplace_back(item.substr(0, eq), item.substr(eq + 1));
+            }
+        }
+    }
+    if (cli_default_cv.empty()) {
+        if (const char* env_def = std::getenv("NC_DEFAULT_CONTROL_VECTOR")) cli_default_cv = env_def;
+    }
+    for (const auto& kv : cli_control_vectors) {
+        std::shared_ptr<const nc::GlpControlVector> loaded;
+        std::string cv_err;
+        const auto& cfg = engine.weights().cfg;
+        if (!engine.cv_registry().register_from_file(
+                kv.first, kv.second, static_cast<int>(engine.weights().blocks.size()),
+                cfg.dim, cfg.num_residual_streams,
+                engine.model_quant_sha256(), engine.model_kv_quant(), loaded, cv_err)) {
+            std::fprintf(stderr, "[error] Failed loading control_vector '%s' from %s: %s\n",
+                         kv.first.c_str(), kv.second.c_str(), cv_err.c_str());
+            return 1;
+        }
+        std::printf("[cv] Registered '%s' (spec_v=%d, rank=%d, layers=%zu, rt=%.12s)\n",
+                    loaded->name.c_str(), loaded->spec_version, loaded->rank,
+                    loaded->sorted_layers.size(), loaded->runtime_digest.c_str());
+    }
+    if (!cli_default_cv.empty()) {
+        std::string cv_err;
+        if (!engine.cv_registry().set_default(cli_default_cv, cv_err)) {
+            std::fprintf(stderr, "[error] %s\n", cv_err.c_str());
+            return 1;
+        }
+        std::printf("[cv] Default control_vector: %s\n", cli_default_cv.c_str());
     }
 
     if (rt.tp_world > 1 && rt.tp_rank > 0) {

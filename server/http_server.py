@@ -2729,6 +2729,11 @@ def make_handler(
                 if res.get("error"):
                     self._send_json(int(res.get("status", 400)), {"error": res["error"]})
                 else:
+                    positions = res.get("positions")
+                    if isinstance(positions, list):
+                        for idx, pos in enumerate(positions):
+                            if idx < len(scored_token_ids) and scored_token_ids[idx] < 0 and isinstance(pos, dict):
+                                pos["token_id"] = -1
                     self._send_json(200, res)
             except Exception as exc:
                 self._send_json(500, {"error": str(exc)})

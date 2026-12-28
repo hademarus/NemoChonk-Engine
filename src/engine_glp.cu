@@ -682,13 +682,13 @@ void NemoChonkEngine::process_one_diag_task(const std::shared_ptr<DiagTask>& tas
                 }
                 double lse = max_v + std::log(sum_exp);
 
-                int tid = task->scored_token_ids[mi];
-                if (tid < 0 || tid >= V) tid = argmax_id;
-                double tlp = static_cast<double>(row[tid]) - lse;
+                int raw_tid = task->scored_token_ids[mi];
+                int eval_tid = (raw_tid >= 0 && raw_tid < V) ? raw_tid : argmax_id;
+                double tlp = static_cast<double>(row[eval_tid]) - lse;
                 sum_nll += -tlp;
 
                 PosOut po;
-                po.token_id = tid;
+                po.token_id = (raw_tid >= 0 && raw_tid < V) ? raw_tid : -1;
                 po.token_lp = tlp;
 
                 // Check fixed-support target_token_ids

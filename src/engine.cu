@@ -17098,6 +17098,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         bool any_spec = false;
         bool any_sparse_draft = false;
         bool any_tool_header_step = false;
+        bool any_cv_step = false;
         std::vector<int>  gpu_drafted_k(B, 0);
         std::vector<int>  lane_k_sparse(B, 0);
         std::vector<bool> used_hybrid_copy(B, false);
@@ -17108,6 +17109,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             const bool th_active = active[dec_slots[b]]->req.tool_header.active() ||
                                    active[dec_slots[b]]->req.json_constraint.enabled();
             if (th_active) any_tool_header_step = true;
+            if (slots_[dec_slots[b]].active_cv.active()) any_cv_step = true;
             if (th_active || active[dec_slots[b]]->close_think_next) {
                 used_k[b] = 0;
             }
@@ -17348,7 +17350,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
         // Round 6 Bet #2: Zero-Sync 4-Rank CUDA 13 Conditional Super-Graph (1 TCP hop, 0 mid-chain syncs!)
         // Executes MTP(d=0..4) + GPU IF/SWITCH stopping-time gate + TRUNK+VERIFY(R=2..6) inside ONE graph!
-        if (can_v6_cond_b1 && !any_tool_header_step && max_gpu_draft_k > 0) {
+        if (can_v6_cond_b1 && !any_tool_header_step && !any_cv_step && max_gpu_draft_k > 0) {
             const int s0 = dec_slots[0];
             auto& sess0  = *active[s0];
             const auto& params0 = sess0.req.params;
@@ -17479,7 +17481,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }
 
         // Round 7 Bet C: Multi-lane (B=2..8) 1-Graph Fused MTP+Trunk+Verify + Dynamic Post-Draft Conditional Allocation!
-        if (!ran_fused_cond_b1 && !any_tool_header_step && can_v7_fused_multi && max_gpu_draft_k > 0) {
+        if (!ran_fused_cond_b1 && !any_tool_header_step && !any_cv_step && can_v7_fused_multi && max_gpu_draft_k > 0) {
             static const int env_multi_fixed_k = []() {
                 const char* e = std::getenv("NC_V7_MULTI_FIXED_K");
                 return e ? std::atoi(e) : 0;
@@ -18501,7 +18503,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         const bool ext_long_ctx = (verify_max_valid > weights_.cfg.dsa_topk);
         const int64_t ext_score_cap = static_cast<int64_t>(scratch_.max_score_rows) * slots_[verify_lanes[0].slot_id].max_seq_len;
         const int ext_score_stride = static_cast<int>((ext_score_cap / std::max(1, total_rows)) & ~int64_t(15));
-        can_ext_graph = trunk_graph_enabled_ && !env_pv_telemetry && !any_tool_header_step &&
+        can_ext_graph = trunk_graph_enabled_ && !env_pv_telemetry && !any_tool_header_step && !any_cv_step &&
             (total_rows >= 1 && total_rows <= 32) &&
             (B >= 1 && B <= SmqaLaneBatch::MAX_LANES) &&
             (!ext_long_ctx || verify_max_valid <= ext_score_stride) &&
@@ -18747,7 +18749,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     break;
                 }
             }
-            const bool ran_tv_graph = !env_pv_telemetry && !any_tool_header_step && run_trunk_verify_flash_graph(
+            const bool ran_tv_graph = !env_pv_telemetry && !any_tool_header_step && !any_cv_step && run_trunk_verify_flash_graph(
                 verify_lanes.data(), B, total_rows, any_spec,
                 all_greedy_v, env_block_verify, all_gpu_drafts_synced,
                 gpu_draft_synced_mask,

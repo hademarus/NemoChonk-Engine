@@ -13,9 +13,13 @@ Endpoints served via `server/http_server.py`:
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
+import re
+import tempfile
+import uuid
 from typing import Any
 
 SEMIF_LETTER_SYSTEM = (
@@ -209,6 +213,146 @@ def _empty_thinking_suffix(tokenizer: Any) -> list[int]:
     return []
 
 
+def _normalize_image_assets(
+    raw_assets: Any,
+    multipart_files: dict[str, tuple[str | None, bytes]] | None = None,
+) -> dict[str, str]:
+    """Validate and resolve TypeSafe `assets` into `{ref: image_url_or_data_uri}`.
+
+    Supports:
+      - Multipart file parts: `{"type": "image", "part": "<part_name>"}`
+      - JSON inline base64:   `{"type": "image", "data": "<b64>", "media_type": "image/jpeg"}`
+                              (or `"base64"` / data URI in `"data"` or `"url"`)
+      - JSON remote URL:      `{"type": "image", "url": "https://..."}`
+    """
+    files = multipart_files or {}
+    if raw_assets is None:
+        if files:
+            orphan = ", ".join(sorted(files))
+            raise JevValidationError(
+                f"Multipart file part(s) not referenced by any asset: {orphan}.",
+                param="assets",
+            )
+        return {}
+    if not isinstance(raw_assets, dict):
+        raise JevValidationError(
+            "'assets' must be an object mapping reference strings to asset definitions.",
+            param="assets",
+        )
+
+    resolved: dict[str, str] = {}
+    used_parts: set[str] = set()
+    for ref, adef in raw_assets.items():
+        ref_key = str(ref)
+        if not ref_key:
+            raise JevValidationError("Asset reference key must be non-empty.", param="assets")
+        if not isinstance(adef, dict):
+            raise JevValidationError(
+                f"Asset '{ref_key}' must be an object.",
+                param=f"assets.{ref_key}",
+            )
+        atype = str(adef.get("type") or "").strip().lower()
+        if atype != "image":
+            raise JevValidationError(
+                f"Unsupported asset type {adef.get('type')!r} for '{ref_key}': only 'image' is supported.",
+                param=f"assets.{ref_key}.type",
+                code="unsupported_asset_type",
+            )
+
+        part_name = adef.get("part")
+        url_val = adef.get("url")
+        data_val = adef.get("data") if "data" in adef else adef.get("base64")
+
+        if part_name is not None:
+            if not isinstance(part_name, str) or not part_name.strip():
+                raise JevValidationError(
+                    f"Asset '{ref_key}' 'part' must be a non-empty string.",
+                    param=f"assets.{ref_key}.part",
+                )
+            if part_name not in files:
+                raise JevValidationError(
+                    f"Asset '{ref_key}' references missing multipart file part '{part_name}'.",
+                    param=f"assets.{ref_key}.part",
+                )
+            if part_name in used_parts:
+                raise JevValidationError(
+                    f"Multipart file part '{part_name}' is referenced by multiple assets.",
+                    param=f"assets.{ref_key}.part",
+                )
+            used_parts.add(part_name)
+            part_ct, part_bytes = files[part_name]
+            if not part_bytes:
+                raise JevValidationError(
+                    f"Multipart file part '{part_name}' is empty.",
+                    param=f"assets.{ref_key}.part",
+                )
+            mime = (part_ct or "application/octet-stream").split(";", 1)[0].strip().lower()
+            allowed_mimes = ("image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif", "application/octet-stream", "")
+            if mime not in allowed_mimes:
+                raise JevValidationError(
+                    f"Unsupported image content-type {mime!r} for part '{part_name}'.",
+                    param=f"assets.{ref_key}.part",
+                )
+            b64 = base64.b64encode(part_bytes).decode("ascii")
+            resolved[ref_key] = f"data:{mime or 'image/png'};base64,{b64}"
+        elif isinstance(url_val, str) and url_val.strip():
+            resolved[ref_key] = url_val.strip()
+        elif isinstance(data_val, str) and data_val.strip():
+            raw_s = data_val.strip()
+            if raw_s.startswith("data:"):
+                resolved[ref_key] = raw_s
+            else:
+                mime = str(adef.get("media_type") or adef.get("mime_type") or "image/png").strip()
+                resolved[ref_key] = f"data:{mime};base64,{raw_s}"
+        else:
+            raise JevValidationError(
+                f"Image asset '{ref_key}' requires 'part' (multipart), 'data' (base64), or 'url'.",
+                param=f"assets.{ref_key}",
+            )
+
+    unused = sorted(set(files.keys()) - used_parts)
+    if unused:
+        raise JevValidationError(
+            f"Unreferenced multipart file part(s): {', '.join(unused)}.",
+            param="assets",
+        )
+    return resolved
+
+
+def _build_user_content_with_assets(
+    payload_text: str,
+    asset_urls: dict[str, str] | None,
+) -> Any:
+    """Split `payload_text` into multimodal text + `image_url` chunks when `asset_urls` is non-empty."""
+    if not asset_urls:
+        return payload_text
+    keys_sorted = sorted(asset_urls.keys(), key=len, reverse=True)
+    pat = re.compile("(" + "|".join(re.escape(k) for k in keys_sorted) + ")")
+    parts = pat.split(payload_text)
+    chunks: list[dict[str, Any]] = []
+    inserted: set[str] = set()
+    for part in parts:
+        if not part:
+            continue
+        if part in asset_urls:
+            chunks.append({"type": "text", "text": part})
+            if part not in inserted:
+                inserted.add(part)
+                chunks.append({"type": "image_url", "image_url": {"url": asset_urls[part]}})
+        else:
+            chunks.append({"type": "text", "text": part})
+
+    # Attach any declared image asset whose ref string was not literally present in state/criterion
+    unmatched = [k for k in asset_urls if k not in inserted]
+    if unmatched:
+        prefix_chunks: list[dict[str, Any]] = []
+        for k in unmatched:
+            prefix_chunks.append({"type": "text", "text": f"[Image asset: {k}]\n"})
+            prefix_chunks.append({"type": "image_url", "image_url": {"url": asset_urls[k]}})
+        chunks = prefix_chunks + chunks
+    return chunks
+
+
 def _encode_semif_prompt(
     tokenizer: Any,
     state: Any,
@@ -216,8 +360,9 @@ def _encode_semif_prompt(
     options: list[tuple[str, str]],
     *,
     numeric_labels: bool = False,
-) -> list[int]:
-    """Encode a single-pass SemIf decision prompt with empty thinking block."""
+    asset_urls: dict[str, str] | None = None,
+) -> tuple[list[int], list[tuple[int, int, bytes]]]:
+    """Encode a single-pass SemIf decision prompt with empty thinking block and optional image assets."""
     if numeric_labels:
         sys_prompt = SEMIF_NUMBER_SYSTEM
         opt_rows = [
@@ -235,13 +380,54 @@ def _encode_semif_prompt(
         "criterion": instructions,
         "options": opt_rows,
     }
+    payload_text = json.dumps(payload, ensure_ascii=False)
+    user_content = _build_user_content_with_assets(payload_text, asset_urls)
     msgs = [
         {"role": "system", "content": sys_prompt},
-        {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        {"role": "user", "content": user_content},
     ]
-    prompt_ids, _ = tokenizer.encode_chat(msgs, reasoning_effort="low")
+    prompt_ids, images = tokenizer.encode_chat(msgs, reasoning_effort="low")
     suffix = _empty_thinking_suffix(tokenizer)
-    return list(prompt_ids) + suffix
+    return list(prompt_ids) + suffix, list(images)
+
+
+def _publish_ipc_images(
+    images: list[tuple[int, int, bytes]],
+    shm_ring: Any = None,
+) -> tuple[list[dict[str, Any]], list[str], list[int], list[int]]:
+    """Publish preprocessed FP32 CHW images to SHM ring or `/dev/shm` files for IPC."""
+    if not images:
+        return [], [], [], []
+    if shm_ring is not None:
+        shm_pub = shm_ring.publish_images(images)
+        if shm_pub is not None:
+            descs, slots, gens = shm_pub
+            return descs, [], slots, gens
+    tmp_paths: list[str] = []
+    descs = []
+    shm_dir = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
+    for idx, (h, w, raw_f32) in enumerate(images):
+        fpath = os.path.join(shm_dir, f"nc_diag_img_{uuid.uuid4().hex}_{idx}.f32")
+        with open(fpath, "wb") as f:
+            f.write(raw_f32)
+        tmp_paths.append(fpath)
+        descs.append({"height": h, "width": w, "path": fpath})
+    return descs, tmp_paths, [], []
+
+
+def _cleanup_ipc_images(
+    tmp_paths: list[str],
+    shm_ring: Any,
+    shm_slots: list[int],
+    shm_gens: list[int],
+) -> None:
+    if shm_slots and shm_ring is not None:
+        shm_ring.abort(shm_slots, shm_gens)
+    for p in tmp_paths:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
 
 
 def _aggregate_variant_logprobs(
@@ -269,6 +455,9 @@ def _query_option_logprobs(
     option_variant_ids: list[list[int]],
     cv_spec: str,
     max_seq_len: int | None = None,
+    *,
+    images: list[tuple[int, int, bytes]] | None = None,
+    shm_ring: Any = None,
 ) -> tuple[list[float], float]:
     """Run one single-pass `diag_logprobs` IPC call for the given option token variants."""
     if not prompt_ids:
@@ -288,8 +477,9 @@ def _query_option_logprobs(
                 flat_targets.append(tid)
 
     pos = len(prompt_ids) - 1
-    res = client.rpc(
-        {
+    img_descs, tmp_paths, shm_slots, shm_gens = _publish_ipc_images(images or [], shm_ring=shm_ring)
+    try:
+        rpc_req: dict[str, Any] = {
             "op": "diag_logprobs",
             "full_ids": prompt_ids,
             "prompt_len": len(prompt_ids),
@@ -300,9 +490,12 @@ def _query_option_logprobs(
             "gate_pos": pos,
             "steer_from_pos": pos,
             "control_vector": cv_spec,
-        },
-        timeout=600.0,
-    )
+        }
+        if img_descs:
+            rpc_req["images"] = img_descs
+        res = client.rpc(rpc_req, timeout=600.0)
+    finally:
+        _cleanup_ipc_images(tmp_paths, shm_ring, shm_slots, shm_gens)
     if res.get("error"):
         raise RuntimeError(str(res["error"]))
     positions = res.get("positions") or []
@@ -325,6 +518,8 @@ def _score_options_single_pass(
     temperature: float,
     cv_spec: str,
     max_seq_len: int | None,
+    asset_urls: dict[str, str] | None = None,
+    shm_ring: Any = None,
 ) -> tuple[list[float], list[float], int]:
     """Score `options` in one pass; returns `(probs, raw_opt_logprobs, input_tokens)`."""
     n = len(options)
@@ -333,22 +528,29 @@ def _score_options_single_pass(
     if n <= len(LETTERS):
         lvars = token_cache.letter_variants()
         opt_var_ids = [lvars[LETTERS[i]] for i in range(n)]
-        prompt_ids = _encode_semif_prompt(tokenizer, state, instructions, options, numeric_labels=False)
-        opt_lps, _ = _query_option_logprobs(client, prompt_ids, opt_var_ids, cv_spec, max_seq_len)
+        prompt_ids, images = _encode_semif_prompt(
+            tokenizer, state, instructions, options, numeric_labels=False, asset_urls=asset_urls
+        )
+        opt_lps, _ = _query_option_logprobs(
+            client, prompt_ids, opt_var_ids, cv_spec, max_seq_len, images=images, shm_ring=shm_ring
+        )
         return _softmax_with_temp(opt_lps, temperature), opt_lps, len(prompt_ids)
 
     nvars = token_cache.number_variants(n)
     if nvars is not None:
         opt_var_ids = [nvars[str(i)] for i in range(n)]
-        prompt_ids = _encode_semif_prompt(tokenizer, state, instructions, options, numeric_labels=True)
-        opt_lps, _ = _query_option_logprobs(client, prompt_ids, opt_var_ids, cv_spec, max_seq_len)
+        prompt_ids, images = _encode_semif_prompt(
+            tokenizer, state, instructions, options, numeric_labels=True, asset_urls=asset_urls
+        )
+        opt_lps, _ = _query_option_logprobs(
+            client, prompt_ids, opt_var_ids, cv_spec, max_seq_len, images=images, shm_ring=shm_ring
+        )
         return _softmax_with_temp(opt_lps, temperature), opt_lps, len(prompt_ids)
 
     # Fallback for >26 options when numeric indices are multi-token: 2-stage A..Z tournament.
     chunk_size = 25
     chunks = [options[i : i + chunk_size] for i in range(0, n, chunk_size)]
     total_in_toks = 0
-    # Stage 1: score each chunk independently and collect top candidates per chunk
     per_chunk_probs: list[list[float]] = []
     shortlist_indices: list[int] = []
     per_chunk_keep = max(1, min(chunk_size, 26 // max(1, len(chunks))))
@@ -364,6 +566,8 @@ def _score_options_single_pass(
             temperature=temperature,
             cv_spec=cv_spec,
             max_seq_len=max_seq_len,
+            asset_urls=asset_urls,
+            shm_ring=shm_ring,
         )
         total_in_toks += c_toks
         per_chunk_probs.append(c_probs)
@@ -384,6 +588,8 @@ def _score_options_single_pass(
         temperature=temperature,
         cv_spec=cv_spec,
         max_seq_len=max_seq_len,
+        asset_urls=asset_urls,
+        shm_ring=shm_ring,
     )
     total_in_toks += f_toks
 
@@ -557,6 +763,8 @@ def _evaluate_normalized_question(
     cv_spec: str,
     max_seq_len: int | None,
     early_stop_margin: float = 2.5,
+    asset_urls: dict[str, str] | None = None,
+    shm_ring: Any = None,
 ) -> tuple[dict[str, Any], int]:
     """Evaluate one normalized question, returning `(answer_obj, input_tokens)`."""
     qtype = qnorm["type"]
@@ -584,6 +792,8 @@ def _evaluate_normalized_question(
                 temperature=temperature,
                 cv_spec=cv_spec,
                 max_seq_len=max_seq_len,
+                asset_urls=asset_urls,
+                shm_ring=shm_ring,
             )
             total_in_toks += in_toks_r
             used_rots += 1
@@ -608,6 +818,8 @@ def _evaluate_normalized_question(
             temperature=temperature,
             cv_spec=cv_spec,
             max_seq_len=max_seq_len,
+            asset_urls=asset_urls,
+            shm_ring=shm_ring,
         )
 
     if qtype == "noul":
@@ -644,17 +856,13 @@ def handle_systemone(
     token_cache: OptionTokenCache,
     model_name: str,
     cv_spec: str,
+    multipart_files: dict[str, tuple[str | None, bytes]] | None = None,
+    shm_ring: Any = None,
 ) -> dict[str, Any]:
-    """Execute a TypeSafe `POST /v1/systemone` request."""
+    """Execute a TypeSafe `POST /v1/systemone` request (text, JSON, or image assets)."""
     if "state" not in body or body["state"] is None:
         raise JevValidationError("'state' is required and must not be null.", param="state")
-    assets = body.get("assets")
-    if assets:
-        raise JevValidationError(
-            "Image/media 'assets' are not yet supported on /v1/systemone (text and JSON state only).",
-            param="assets",
-            code="unsupported_parameter",
-        )
+    asset_urls = _normalize_image_assets(body.get("assets"), multipart_files=multipart_files)
     raw_questions = body.get("questions")
     if not isinstance(raw_questions, dict) or not raw_questions:
         raise JevValidationError("'questions' must be a non-empty object mapping question IDs to definitions.", param="questions")
@@ -682,6 +890,8 @@ def handle_systemone(
             rotations=rotations,
             cv_spec=cv_spec,
             max_seq_len=max_seq_len,
+            asset_urls=asset_urls,
+            shm_ring=shm_ring,
         )
         answers[qid] = ans
         total_input_tokens += in_toks
@@ -745,12 +955,15 @@ def handle_decisions(
     token_cache: OptionTokenCache,
     model_name: str,
     cv_spec: str,
+    multipart_files: dict[str, tuple[str | None, bytes]] | None = None,
+    shm_ring: Any = None,
 ) -> dict[str, Any]:
     """Execute an OpenDecisions-compatible `POST /v1/decisions` request."""
     state = body["context"] if "context" in body and body["context"] is not None else body.get("state")
     if state is None:
         raise JevValidationError("'context' (or 'state') is required.", param="context")
 
+    asset_urls = _normalize_image_assets(body.get("assets"), multipart_files=multipart_files)
     normalized = _normalize_decisions_questions(body.get("questions"))
     temps = _resolve_request_temps(body)
     rotations = _resolve_rotations(body)
@@ -774,6 +987,8 @@ def handle_decisions(
             rotations=rotations,
             cv_spec=cv_spec,
             max_seq_len=max_seq_len,
+            asset_urls=asset_urls,
+            shm_ring=shm_ring,
         )
         total_input_tokens += in_toks
         if ans["type"] == "noul":
@@ -891,25 +1106,26 @@ def fast_single_token_logprobs(
     *,
     top_k: int,
     cv_spec: str,
+    img_descs: list[dict[str, Any]] | None = None,
 ) -> tuple[int, float, list[int], list[float]]:
     """Single-pass greedy next-token readout via `diag_logprobs` (no decode loop)."""
     pos = len(prompt_ids) - 1
     k_req = max(1, int(top_k))
-    res = client.rpc(
-        {
-            "op": "diag_logprobs",
-            "full_ids": prompt_ids,
-            "prompt_len": len(prompt_ids),
-            "scored_positions": [pos],
-            "scored_token_ids": [-1],
-            "top_k": k_req,
-            "target_token_ids": [],
-            "gate_pos": pos,
-            "steer_from_pos": pos,
-            "control_vector": cv_spec,
-        },
-        timeout=600.0,
-    )
+    rpc_req: dict[str, Any] = {
+        "op": "diag_logprobs",
+        "full_ids": prompt_ids,
+        "prompt_len": len(prompt_ids),
+        "scored_positions": [pos],
+        "scored_token_ids": [-1],
+        "top_k": k_req,
+        "target_token_ids": [],
+        "gate_pos": pos,
+        "steer_from_pos": pos,
+        "control_vector": cv_spec,
+    }
+    if img_descs:
+        rpc_req["images"] = img_descs
+    res = client.rpc(rpc_req, timeout=600.0)
     if res.get("error"):
         raise RuntimeError(str(res["error"]))
     positions = res.get("positions") or []
@@ -932,6 +1148,7 @@ def build_chat_logprobs_for_tokens(
     top_k: int,
     cv_spec: str,
     skip_leading_think: bool = True,
+    img_descs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Score generated token IDs via one `diag_logprobs` pass into OpenAI `choices[0].logprobs`."""
     if not gen_ids:
@@ -957,21 +1174,21 @@ def build_chat_logprobs_for_tokens(
     scored_positions = [p_len - 1 + i for i in content_indices]
     scored_token_ids = [int(gen_ids[i]) for i in content_indices]
 
-    res = client.rpc(
-        {
-            "op": "diag_logprobs",
-            "full_ids": full_ids,
-            "prompt_len": p_len,
-            "scored_positions": scored_positions,
-            "scored_token_ids": scored_token_ids,
-            "top_k": max(1, int(top_k)),
-            "target_token_ids": [],
-            "gate_pos": p_len - 1,
-            "steer_from_pos": p_len - 1,
-            "control_vector": cv_spec,
-        },
-        timeout=600.0,
-    )
+    rpc_req: dict[str, Any] = {
+        "op": "diag_logprobs",
+        "full_ids": full_ids,
+        "prompt_len": p_len,
+        "scored_positions": scored_positions,
+        "scored_token_ids": scored_token_ids,
+        "top_k": max(1, int(top_k)),
+        "target_token_ids": [],
+        "gate_pos": p_len - 1,
+        "steer_from_pos": p_len - 1,
+        "control_vector": cv_spec,
+    }
+    if img_descs:
+        rpc_req["images"] = img_descs
+    res = client.rpc(rpc_req, timeout=600.0)
     if res.get("error"):
         raise RuntimeError(str(res["error"]))
     positions = res.get("positions") or []

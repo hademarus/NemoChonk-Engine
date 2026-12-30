@@ -35,7 +35,9 @@ from jev_api import (
     JevValidationError,
     OptionTokenCache,
     _build_chat_token_logprob,
+    _cleanup_ipc_images,
     _decode_single_token,
+    _publish_ipc_images,
     build_chat_logprobs_for_tokens,
     build_completion_logprobs_for_tokens,
     fast_single_token_logprobs,
@@ -943,6 +945,64 @@ def _parse_multipart_cv(content_type: str, raw: bytes) -> tuple[str | None, byte
     return field_name, file_bytes
 
 
+def _parse_multipart_systemone(
+    content_type: str, raw: bytes
+) -> tuple[dict[str, Any], dict[str, tuple[str | None, bytes]]]:
+    """Parse TypeSafe `multipart/form-data` with a required `request` JSON part and unique file parts."""
+    boundary = None
+    for seg in content_type.split(";"):
+        seg = seg.strip()
+        if seg.lower().startswith("boundary="):
+            boundary = seg.split("=", 1)[1].strip().strip('"')
+            break
+    if not boundary:
+        raise JevValidationError("Missing multipart boundary in Content-Type header.", param="Content-Type")
+    delim = ("--" + boundary).encode("utf-8")
+    parts = raw.split(delim)
+    req_json_raw: bytes | None = None
+    file_parts: dict[str, tuple[str | None, bytes]] = {}
+    seen_names: set[str] = set()
+    for part in parts[1:]:
+        if part.startswith(b"--"):
+            break
+        if part.startswith(b"\r\n"):
+            part = part[2:]
+        if b"\r\n\r\n" not in part:
+            continue
+        hdr_raw, body = part.split(b"\r\n\r\n", 1)
+        if body.endswith(b"\r\n"):
+            body = body[:-2]
+        hdr_txt = hdr_raw.decode("utf-8", errors="replace")
+        m_name = re.search(r'name="([^"]*)"', hdr_txt)
+        if not m_name:
+            raise JevValidationError("Multipart part is missing a name attribute.", param="request")
+        pname = m_name.group(1).strip()
+        if not pname:
+            raise JevValidationError("Multipart part names must be non-empty.", param="request")
+        if pname in seen_names:
+            raise JevValidationError(f"Duplicate multipart part name '{pname}'.", param="request")
+        seen_names.add(pname)
+        m_ct = re.search(r"(?im)^Content-Type:\s*([^\r\n]+)", hdr_txt)
+        part_ct = m_ct.group(1).strip() if m_ct else None
+        if pname == "request":
+            req_json_raw = body
+        else:
+            file_parts[pname] = (part_ct, body)
+
+    if req_json_raw is None:
+        raise JevValidationError(
+            "Multipart request is missing the required 'request' JSON part.",
+            param="request",
+        )
+    try:
+        parsed = json.loads(req_json_raw.decode("utf-8"))
+    except Exception as exc:
+        raise JevValidationError(f"Invalid JSON in 'request' part: {exc}", param="request") from exc
+    if not isinstance(parsed, dict):
+        raise JevValidationError("'request' part JSON must be an object.", param="request")
+    return parsed, file_parts
+
+
 def make_handler(
     client: EngineClient,
     tokenizer: TekkenTokenizer,
@@ -965,7 +1025,7 @@ def make_handler(
         def _cors_headers(self) -> None:
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key, TypeSafe-Danger-Zone-Images")
 
         def _client_gone(self) -> bool:
             """Whether the client closed its connection: readable with nothing to read."""
@@ -1282,6 +1342,25 @@ def make_handler(
             if path == "/v1/diagnostics/control_vectors":
                 self._handle_register_cv(raw)
                 return
+            ct = self.headers.get("Content-Type", "")
+            if path in ("/v1/systemone", "/v1/decisions") and "multipart/form-data" in ct.lower():
+                try:
+                    mp_body, mp_files = _parse_multipart_systemone(ct, raw)
+                except JevValidationError as exc:
+                    err_obj: dict[str, Any] = {
+                        "message": str(exc),
+                        "type": "invalid_request_error",
+                        "code": exc.code,
+                    }
+                    if exc.param is not None:
+                        err_obj["param"] = exc.param
+                    self._send_json(400, {"error": err_obj})
+                    return
+                if path == "/v1/systemone":
+                    self._handle_systemone(mp_body, multipart_files=mp_files)
+                else:
+                    self._handle_decisions(mp_body, multipart_files=mp_files)
+                return
             try:
                 body = json.loads(raw.decode("utf-8"))
             except Exception as exc:
@@ -1526,20 +1605,6 @@ def make_handler(
                 if cv_spec:
                     req["control_vector"] = cv_spec
 
-                if want_logprobs and img_descs:
-                    self._send_json(
-                        400,
-                        {
-                            "error": {
-                                "message": "logprobs with image inputs is not currently supported.",
-                                "type": "invalid_request_error",
-                                "param": "logprobs",
-                                "code": "unsupported_parameter",
-                            }
-                        },
-                    )
-                    return
-
                 req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
                 created = int(time.time())
 
@@ -1548,7 +1613,6 @@ def make_handler(
                     want_logprobs
                     and not body.get("stream", False)
                     and not forced
-                    and not img_descs
                     and not open_think
                     and int(max_toks) == 1
                     and req["temperature"] == 0.0
@@ -1559,6 +1623,7 @@ def make_handler(
                         prompt_ids,
                         top_k=max(1, top_logprobs),
                         cv_spec=cv_spec or "",
+                        img_descs=img_descs or None,
                     )
                     if chosen_id == tokenizer.eos_id or chosen_id == no_call:
                         content_fast = ""
@@ -1946,15 +2011,20 @@ def make_handler(
                     "finish_reason": ("tool_calls" if tool_calls else "stop") if saw_eos else "length",
                 }
                 if want_logprobs:
-                    choice_obj["logprobs"] = build_chat_logprobs_for_tokens(
-                        client,
-                        tokenizer,
-                        prompt_ids,
-                        gen_ids,
-                        top_k=top_logprobs,
-                        cv_spec=cv_spec or "",
-                        skip_leading_think=not open_think,
-                    )
+                    lp_descs, lp_tmp, lp_slots, lp_gens = _publish_ipc_images(images, shm_ring=shm_ring)
+                    try:
+                        choice_obj["logprobs"] = build_chat_logprobs_for_tokens(
+                            client,
+                            tokenizer,
+                            prompt_ids,
+                            gen_ids,
+                            top_k=top_logprobs,
+                            cv_spec=cv_spec or "",
+                            skip_leading_think=not open_think,
+                            img_descs=lp_descs or None,
+                        )
+                    finally:
+                        _cleanup_ipc_images(lp_tmp, shm_ring, lp_slots, lp_gens)
                 self._send_json(
                     200,
                     {
@@ -2887,7 +2957,11 @@ def make_handler(
             except Exception as exc:
                 self._send_json(500, {"error": str(exc)})
 
-        def _handle_systemone(self, body: dict[str, Any]) -> None:
+        def _handle_systemone(
+            self,
+            body: dict[str, Any],
+            multipart_files: dict[str, tuple[str | None, bytes]] | None = None,
+        ) -> None:
             cv_spec, cv_err = self._resolve_request_cv(body)
             if cv_err is not None:
                 self._send_json(cv_err[0], {"error": {"message": cv_err[1], "type": "invalid_request_error"}})
@@ -2900,8 +2974,22 @@ def make_handler(
                     token_cache=jev_token_cache,
                     model_name=model_name,
                     cv_spec=cv_spec or "",
+                    multipart_files=multipart_files,
+                    shm_ring=shm_ring,
                 )
                 self._send_json(200, res)
+            except UnidentifiedImageError:
+                self._send_json(
+                    400,
+                    {
+                        "error": {
+                            "message": _BAD_IMAGE,
+                            "type": "invalid_request_error",
+                            "param": "assets",
+                            "code": "invalid_value",
+                        }
+                    },
+                )
             except JevValidationError as exc:
                 err_obj: dict[str, Any] = {
                     "message": str(exc),
@@ -2911,10 +2999,26 @@ def make_handler(
                 if exc.param is not None:
                     err_obj["param"] = exc.param
                 self._send_json(400, {"error": err_obj})
+            except ValueError as exc:
+                self._send_json(
+                    400,
+                    {
+                        "error": {
+                            "message": str(exc),
+                            "type": "invalid_request_error",
+                            "param": "assets",
+                            "code": "invalid_value",
+                        }
+                    },
+                )
             except Exception as exc:
                 self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
 
-        def _handle_decisions(self, body: dict[str, Any]) -> None:
+        def _handle_decisions(
+            self,
+            body: dict[str, Any],
+            multipart_files: dict[str, tuple[str | None, bytes]] | None = None,
+        ) -> None:
             cv_spec, cv_err = self._resolve_request_cv(body)
             if cv_err is not None:
                 self._send_json(cv_err[0], {"error": {"message": cv_err[1], "type": "invalid_request_error"}})
@@ -2927,8 +3031,22 @@ def make_handler(
                     token_cache=jev_token_cache,
                     model_name=model_name,
                     cv_spec=cv_spec or "",
+                    multipart_files=multipart_files,
+                    shm_ring=shm_ring,
                 )
                 self._send_json(200, res)
+            except UnidentifiedImageError:
+                self._send_json(
+                    400,
+                    {
+                        "error": {
+                            "message": _BAD_IMAGE,
+                            "type": "invalid_request_error",
+                            "param": "assets",
+                            "code": "invalid_value",
+                        }
+                    },
+                )
             except JevValidationError as exc:
                 err_obj: dict[str, Any] = {
                     "message": str(exc),
@@ -2938,6 +3056,18 @@ def make_handler(
                 if exc.param is not None:
                     err_obj["param"] = exc.param
                 self._send_json(400, {"error": err_obj})
+            except ValueError as exc:
+                self._send_json(
+                    400,
+                    {
+                        "error": {
+                            "message": str(exc),
+                            "type": "invalid_request_error",
+                            "param": "assets",
+                            "code": "invalid_value",
+                        }
+                    },
+                )
             except Exception as exc:
                 self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
 

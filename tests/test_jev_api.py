@@ -106,17 +106,28 @@ class FakeTokenizer:
         continue_final: bool = False,
     ) -> tuple[list[int], list]:
         ids = [self.bos_id]
+        imgs: list[tuple[int, int, bytes]] = []
         for m in messages:
-            content = str(m.get("content") or "")
+            content = m.get("content")
             if m.get("role") == "system":
                 ids.append(self._specials["[SYSTEM_PROMPT]"])
-                ids.extend(self.encode_text(content))
+                ids.extend(self.encode_text(str(content or "")))
                 ids.append(self._specials["[/SYSTEM_PROMPT]"])
             else:
                 ids.append(self._specials["[INST]"])
-                ids.extend(self.encode_text(content))
+                if isinstance(content, list):
+                    for part in content:
+                        if not isinstance(part, dict):
+                            continue
+                        if part.get("type") == "text":
+                            ids.extend(self.encode_text(str(part.get("text") or "")))
+                        elif part.get("type") == "image_url":
+                            ids.append(10)  # [IMG] placeholder token
+                            imgs.append((28, 28, b"\x00" * (3 * 28 * 28 * 4)))
+                else:
+                    ids.extend(self.encode_text(str(content or "")))
                 ids.append(self._specials["[/INST]"])
-        return ids, []
+        return ids, imgs
 
     def decode_ids(self, ids: list[int], skip_special: bool = False) -> str:
         parts: list[str] = []
@@ -172,12 +183,24 @@ class FakeEngine:
         }
 
 
-def _http_post(engine: FakeEngine, tok: FakeTokenizer, path: str, body: dict) -> tuple[int, dict]:
-    data = json.dumps(body).encode("utf-8")
-    req = (
-        f"POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
-        f"Content-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n"
-    ).encode("utf-8")
+def _http_post_raw(
+    engine: FakeEngine,
+    tok: FakeTokenizer,
+    path: str,
+    data: bytes,
+    content_type: str = "application/json",
+    extra_headers: dict[str, str] | None = None,
+) -> tuple[int, dict]:
+    hdr_lines = [
+        f"POST {path} HTTP/1.1",
+        "Host: localhost",
+        "Connection: close",
+        f"Content-Type: {content_type}",
+        f"Content-Length: {len(data)}",
+    ]
+    for k, v in (extra_headers or {}).items():
+        hdr_lines.append(f"{k}: {v}")
+    req = ("\r\n".join(hdr_lines) + "\r\n\r\n").encode("utf-8")
     reply = io.BytesIO()
     c_sock, s_sock = socket.socketpair()
     sock = Mock(wraps=s_sock)
@@ -196,6 +219,24 @@ def _http_post(engine: FakeEngine, tok: FakeTokenizer, path: str, body: dict) ->
     with HTTPResponse(sock) as resp:
         resp.begin()
         return resp.status, json.loads(resp.read().decode("utf-8"))
+
+
+def _http_post(engine: FakeEngine, tok: FakeTokenizer, path: str, body: dict) -> tuple[int, dict]:
+    return _http_post_raw(engine, tok, path, json.dumps(body).encode("utf-8"))
+
+
+def _build_multipart(boundary: str, parts: list[tuple[str, str | None, bytes]]) -> bytes:
+    chunks: list[bytes] = []
+    for name, ct, payload in parts:
+        chunks.append(f"--{boundary}\r\n".encode("utf-8"))
+        chunks.append(f'Content-Disposition: form-data; name="{name}"\r\n'.encode("utf-8"))
+        if ct:
+            chunks.append(f"Content-Type: {ct}\r\n".encode("utf-8"))
+        chunks.append(b"\r\n")
+        chunks.append(payload)
+        chunks.append(b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(chunks)
 
 
 class MathHelperTest(unittest.TestCase):
@@ -443,12 +484,120 @@ class SystemOneApiTest(unittest.TestCase):
             "/v1/systemone",
             {
                 "state": "x",
-                "assets": [{"type": "image", "url": "https://example.com/a.png"}],
-                "questions": {"a": {"type": "noul", "instructions": "Is it red?"}},
+                "assets": {"a": {"type": "audio", "url": "https://example.com/a.mp3"}},
+                "questions": {"a": {"type": "noul", "instructions": "Is it loud?"}},
             },
         )
         self.assertEqual(st, 400)
-        self.assertEqual(err["error"]["param"], "assets")
+        self.assertEqual(err["error"]["code"], "unsupported_asset_type")
+
+    def test_multipart_image_assets_and_strict_validation(self):
+        tid_a = self.tok.encode_text("A")[0]
+        tid_b = self.tok.encode_text("B")[0]
+        seen_images: list[list] = []
+
+        def responder(payload: dict) -> dict:
+            seen_images.append(list(payload.get("images") or []))
+            tids = payload["target_token_ids"][0]
+            lps = {tid_a: math.log(0.92), tid_b: math.log(0.08)}
+            return {
+                "num_tokens": 1,
+                "mean_nll": 0.08,
+                "positions": [{"token_id": -1, "token_logprob": 0.0, "top_k_ids": tids, "top_k_logprobs": [lps.get(t, -20.0) for t in tids]}],
+            }
+
+        eng = FakeEngine(diag_responder=responder)
+        req_obj = {
+            "model": "NemoChonk-Nano",
+            "state": {"door": "a3f1c2e8-door"},
+            "assets": {"a3f1c2e8-door": {"type": "image", "part": "door-photo"}},
+            "calibrate": False,
+            "questions": {
+                "person_present": {"type": "noul", "instructions": "Is there a person in door?"},
+            },
+        }
+        boundary = "----TestBoundary123"
+        mp_body = _build_multipart(
+            boundary,
+            [
+                ("request", "application/json", json.dumps(req_obj).encode("utf-8")),
+                ("door-photo", "image/jpeg", b"\xff\xd8\xff\xe0FAKEJPEG"),
+            ],
+        )
+        st, data = _http_post_raw(
+            eng,
+            self.tok,
+            "/v1/systemone",
+            mp_body,
+            content_type=f"multipart/form-data; boundary={boundary}",
+            extra_headers={"TypeSafe-Danger-Zone-Images": "true"},
+        )
+        self.assertEqual(st, 200)
+        self.assertAlmostEqual(data["answers"]["person_present"]["noul"], 0.92, places=4)
+        self.assertEqual(len(seen_images), 1)
+        self.assertEqual(len(seen_images[0]), 1)
+        self.assertEqual(seen_images[0][0]["height"], 28)
+
+        # Orphaned file part must fail closed with 400
+        mp_orphan = _build_multipart(
+            boundary,
+            [
+                ("request", "application/json", json.dumps(req_obj).encode("utf-8")),
+                ("door-photo", "image/jpeg", b"\xff\xd8\xff\xe0FAKEJPEG"),
+                ("extra-part", "image/png", b"\x89PNG"),
+            ],
+        )
+        st_orph, err_orph = _http_post_raw(
+            eng, self.tok, "/v1/systemone", mp_orphan, content_type=f"multipart/form-data; boundary={boundary}"
+        )
+        self.assertEqual(st_orph, 400)
+        self.assertIn("Unreferenced", err_orph["error"]["message"])
+
+        # Box question must STILL fail closed even with a valid image asset
+        req_box = dict(req_obj, questions={"loc": {"type": "box", "instructions": "Locate person"}})
+        mp_box = _build_multipart(
+            boundary,
+            [
+                ("request", "application/json", json.dumps(req_box).encode("utf-8")),
+                ("door-photo", "image/jpeg", b"\xff\xd8\xff\xe0FAKEJPEG"),
+            ],
+        )
+        st_box, err_box = _http_post_raw(
+            eng, self.tok, "/v1/systemone", mp_box, content_type=f"multipart/form-data; boundary={boundary}"
+        )
+        self.assertEqual(st_box, 400)
+        self.assertEqual(err_box["error"]["code"], "unsupported_question_type")
+
+    def test_json_inline_image_assets(self):
+        tid_a = self.tok.encode_text("A")[0]
+        tid_b = self.tok.encode_text("B")[0]
+        seen_images: list[list] = []
+
+        def responder(payload: dict) -> dict:
+            seen_images.append(list(payload.get("images") or []))
+            tids = payload["target_token_ids"][0]
+            lps = {tid_a: math.log(0.85), tid_b: math.log(0.15)}
+            return {
+                "num_tokens": 1,
+                "mean_nll": 0.15,
+                "positions": [{"token_id": -1, "token_logprob": 0.0, "top_k_ids": tids, "top_k_logprobs": [lps.get(t, -20.0) for t in tids]}],
+            }
+
+        eng = FakeEngine(diag_responder=responder)
+        st, data = _http_post(
+            eng,
+            self.tok,
+            "/v1/systemone",
+            {
+                "state": "Inspect the attached photo",
+                "assets": {"photo": {"type": "image", "data": "iVBORw0KGgo=", "media_type": "image/png"}},
+                "calibrate": False,
+                "questions": {"red": {"type": "noul", "instructions": "Is the photo mostly red?"}},
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertAlmostEqual(data["answers"]["red"]["noul"], 0.85, places=4)
+        self.assertEqual(len(seen_images[0]), 1)
 
 
 class DecisionsApiTest(unittest.TestCase):

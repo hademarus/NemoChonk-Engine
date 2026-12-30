@@ -135,6 +135,7 @@ struct DiagTask {
     std::vector<std::vector<int>> target_token_ids;
     int gate_pos = -1;
     int steer_from_pos = 0;
+    std::vector<ImageInput> images;
     // Shared
     ResolvedControlVector cv;
     // Outputs
@@ -303,7 +304,8 @@ public:
         int gate_pos,
         int steer_from_pos,
         std::string& json_out,
-        std::string& err_out);
+        std::string& err_out,
+        const std::vector<ImageInput>& images = {});
 
 private:
     void allocate_scratchpads();

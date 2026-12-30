@@ -405,7 +405,8 @@ bool NemoChonkEngine::execute_diag_logprobs(
     int gate_pos,
     int steer_from_pos,
     std::string& json_out,
-    std::string& err_out)
+    std::string& err_out,
+    const std::vector<ImageInput>& images)
 {
     auto task = std::make_shared<DiagTask>();
     task->kind             = DiagTask::Kind::LOGPROBS;
@@ -418,6 +419,7 @@ bool NemoChonkEngine::execute_diag_logprobs(
     task->cv               = cv;
     task->gate_pos         = gate_pos;
     task->steer_from_pos   = steer_from_pos;
+    task->images           = images;
 
     auto fut = task->done_promise.get_future();
     {
@@ -621,6 +623,72 @@ void NemoChonkEngine::process_one_diag_task(const std::shared_ptr<DiagTask>& tas
 
         const int D = cfg.dim;
         const int V = cfg.vocab_size;
+
+        __nv_bfloat16* d_all_img_embeds = nullptr;
+        int* d_img_embed_idx_full = nullptr;
+        struct VisionGuard {
+            __nv_bfloat16*& embeds;
+            int*& idx;
+            cudaStream_t stream;
+            ~VisionGuard() {
+                if (embeds || idx) {
+                    cudaStreamSynchronize(stream);
+                }
+                if (idx) { cudaFree(idx); idx = nullptr; }
+                if (embeds) { cudaFree(embeds); embeds = nullptr; }
+            }
+        } vision_guard{d_all_img_embeds, d_img_embed_idx_full, main_stream_};
+
+        if (!task->images.empty()) {
+            if (!has_vision_) {
+                task->ok = false;
+                task->error = "Vision encoder is not loaded on this engine";
+                cleanup_slot();
+                task->done_promise.set_value();
+                return;
+            }
+            const auto& vc = vision_cfg_;
+            int total_img_tokens = 0;
+            for (const auto& img : task->images) {
+                int h_m = (img.height / vc.patch_size) / vc.spatial_merge_size;
+                int w_m = (img.width  / vc.patch_size) / vc.spatial_merge_size;
+                total_img_tokens += h_m * w_m;
+            }
+            if (total_img_tokens > 0) {
+                NC_CUDA_CHECK(cudaMalloc(
+                    &d_all_img_embeds,
+                    static_cast<size_t>(total_img_tokens) * D * sizeof(__nv_bfloat16)));
+                int offset = 0;
+                for (const auto& img : task->images) {
+                    int n_m = ((img.height / vc.patch_size) / vc.spatial_merge_size) *
+                              ((img.width  / vc.patch_size) / vc.spatial_merge_size);
+                    if (!encode_vision_image(
+                            img,
+                            d_all_img_embeds + static_cast<size_t>(offset) * D,
+                            main_stream_)) {
+                        task->ok = false;
+                        task->error = "Vision encoding failed during diag_logprobs";
+                        cleanup_slot();
+                        task->done_promise.set_value();
+                        return;
+                    }
+                    offset += n_m;
+                }
+                std::vector<int> h_img_idx(task->full_ids.size(), -1);
+                int cur_img_tok = 0;
+                for (size_t i = 0; i < task->full_ids.size(); ++i) {
+                    if (task->full_ids[i] == vc.image_token_id && cur_img_tok < total_img_tokens) {
+                        h_img_idx[i] = cur_img_tok++;
+                    }
+                }
+                NC_CUDA_CHECK(cudaMalloc(&d_img_embed_idx_full, task->full_ids.size() * sizeof(int)));
+                NC_CUDA_CHECK(cudaMemcpyAsync(
+                    d_img_embed_idx_full, h_img_idx.data(),
+                    task->full_ids.size() * sizeof(int),
+                    cudaMemcpyHostToDevice, main_stream_));
+            }
+        }
+
         __nv_bfloat16* d_scored_h = nullptr;
         NC_CUDA_CHECK(cudaMalloc(&d_scored_h, static_cast<size_t>(M) * D * sizeof(__nv_bfloat16)));
 
@@ -630,7 +698,9 @@ void NemoChonkEngine::process_one_diag_task(const std::shared_ptr<DiagTask>& tas
                 scratch_.d_tokens, task->full_ids.data() + pos,
                 static_cast<size_t>(cur_len) * sizeof(int),
                 cudaMemcpyHostToDevice, main_stream_));
-            forward_trunk(scratch_.d_tokens, cur_len, false, scratch_.final_hidden, nullptr, nullptr, diag_slot);
+            const int* chunk_img_idx = d_img_embed_idx_full ? (d_img_embed_idx_full + pos) : nullptr;
+            forward_trunk(scratch_.d_tokens, cur_len, false, scratch_.final_hidden,
+                          chunk_img_idx, d_all_img_embeds, diag_slot);
             for (int mi = 0; mi < M; ++mi) {
                 int sp = task->scored_positions[mi];
                 if (sp >= pos && sp < pos + cur_len) {
@@ -643,6 +713,7 @@ void NemoChonkEngine::process_one_diag_task(const std::shared_ptr<DiagTask>& tas
                 }
             }
         }
+        // vision_guard synchronizes and frees d_all_img_embeds / d_img_embed_idx_full on scope exit
 
         const int lbatch_cap = std::max(1, scratch_.max_logits_rows);
         std::vector<float> h_logits(static_cast<size_t>(std::min(M, lbatch_cap)) * V);

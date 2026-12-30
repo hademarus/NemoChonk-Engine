@@ -730,6 +730,13 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                     int gate_pos    = static_cast<int>(extract_json_num(req, "gate_pos", -1));
                     int steer_from  = static_cast<int>(extract_json_num(req, "steer_from_pos", 0));
                     std::string cv_sp = extract_json_str_strict(req, "control_vector");
+                    std::vector<nc::ImageInput> diag_imgs;
+                    if (!extract_json_images(req, shm_ring, diag_imgs)) {
+                        send_all(cli, "{\"error\":\"image " + std::to_string(diag_imgs.size()) +
+                                      " could not be read from shared memory or its file\",\"status\":400}\n");
+                        close(cli);
+                        return;
+                    }
                     nc::ResolvedControlVector rcv;
                     std::string err;
                     if (!cv_sp.empty() && !engine.cv_registry().resolve(cv_sp, rcv, err)) {
@@ -740,7 +747,7 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                     std::string json_out;
                     bool ok = engine.execute_diag_logprobs(
                         full_ids, prompt_len, s_pos, s_toks, top_k, tgt_2d,
-                        rcv, gate_pos, steer_from, json_out, err);
+                        rcv, gate_pos, steer_from, json_out, err, diag_imgs);
                     if (!ok) {
                         send_all(cli, "{\"error\":\"" + json_esc(err) + "\",\"status\":400}\n");
                     } else {

@@ -1613,6 +1613,7 @@ def make_handler(
                     want_logprobs
                     and not body.get("stream", False)
                     and not forced
+                    and rf_schema is None
                     and not open_think
                     and int(max_toks) == 1
                     and req["temperature"] == 0.0

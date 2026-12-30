@@ -787,6 +787,7 @@ void NemoChonkEngine::allocate_scratchpads() {
     // 7 SmqaLaneBatch slots: [0..3]=compact MTP d=0..3, [4]=Trunk verify, [5]=Graphed MTP catchup, [6]=B=1 MTP d=4.
     scratch_.d_smqa_lane_batch = static_cast<SmqaLaneBatch*>(alloc(7ULL * sizeof(SmqaLaneBatch)));
     scratch_.d_dsa_shared_plan = static_cast<DsaSharedPlan*>(alloc(5ULL * sizeof(DsaSharedPlan)));
+    scratch_.d_glp_graph_batch = static_cast<GlpGraphBatch*>(alloc(sizeof(GlpGraphBatch)));
 
     auto alloc_host = [&](size_t bytes) -> void* {
         void* p = nullptr;
@@ -815,6 +816,8 @@ void NemoChonkEngine::allocate_scratchpads() {
     new (scratch_.h_pin_gdp_lane_batch) GdpRingLaneBatch{};
     scratch_.h_pin_smqa_lane_batch = static_cast<SmqaLaneBatch*>(alloc_host(7ULL * sizeof(SmqaLaneBatch)));
     scratch_.h_pin_dsa_shared_plan = static_cast<DsaSharedPlan*>(alloc_host(5ULL * sizeof(DsaSharedPlan)));
+    scratch_.h_pin_glp_graph_batch = static_cast<GlpGraphBatch*>(alloc_host(sizeof(GlpGraphBatch)));
+    new (scratch_.h_pin_glp_graph_batch) GlpGraphBatch{};
 
     // Round 9 W1B: Pre-allocated per-slot MTP/prev_chunk hidden buffers + 36 MiB private PrefillCursor wide_streams
     // + 17.72 MiB persistent Vision embedding slab (eliminates ALL hot-path admission cudaMalloc stalls!)
@@ -7952,10 +7955,13 @@ void NemoChonkEngine::build_dsa_shared_plan(
 void NemoChonkEngine::emit_trunk_dev_kernels(
     int num_lanes, int max_rows, int total_rows, bool long_ctx,
     const SmqaLaneBatch* d_smqa_batch,
-    const DsaSharedPlan* d_dsa_plan)
+    const DsaSharedPlan* d_dsa_plan,
+    uint32_t glp_site_mask)
 {
     const auto& cfg = weights_.cfg;
     const int n_blocks = static_cast<int>(weights_.blocks.size());
+    const bool glp_residual = (glp_site_mask & 1u) != 0;
+    const bool glp_attn     = (glp_site_mask & 2u) != 0;
 
     launch_embed_wide_init(scratch_.d_tokens, weights_.tok_embeddings, scratch_.wide_streams,
                            total_rows, cfg.dim, cfg.num_residual_streams, main_stream_);
@@ -8033,6 +8039,11 @@ void NemoChonkEngine::emit_trunk_dev_kernels(
             launch_linear(lt_handle_, scratch_.smqa_attn_out, smqa.wo, scratch_.mixer_out,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
         }
+        if (glp_attn) {
+            launch_glp_apply_graph_rows(
+                scratch_.mixer_out, 1, cfg.dim, total_rows,
+                scratch_.d_glp_graph_batch, bi, GlpHookSite::ATTN_PRE_RESIDUAL, main_stream_);
+        }
         const __nv_bfloat16 *next_r1_logit = nullptr, *next_n1_w = nullptr;
         __nv_bfloat16* next_o1 = nullptr;
         const __nv_bfloat16 *next_r2_logit = nullptr, *next_n2_w = nullptr;
@@ -8046,12 +8057,40 @@ void NemoChonkEngine::emit_trunk_dev_kernels(
         } else {
             next_r1_logit = weights_.wide_readout_logit; next_n1_w = weights_.final_norm; next_o1 = scratch_.final_hidden;
         }
-        if (blk.spec.ffn == FfnType::NONE) {
+        auto emit_post_layer_write_and_read = [&](
+            const __nv_bfloat16* u1, const __nv_bfloat16* u2,
+            const __nv_bfloat16* write_logit, const __nv_bfloat16* retention_logit)
+        {
+            if (!glp_residual) {
+                launch_wide_write_dual_read_rmsnorm(
+                    scratch_.wide_streams, u1, u2,
+                    write_logit, retention_logit, cfg.wide_max_forget,
+                    next_r1_logit, next_n1_w, next_o1, next_r2_logit, next_n2_w, next_o2,
+                    total_rows, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_);
+                return;
+            }
             launch_wide_write_dual_read_rmsnorm(
-                scratch_.wide_streams, scratch_.mixer_out, nullptr,
-                blk.attn_res.write_logit, blk.attn_res.retention_logit, cfg.wide_max_forget,
-                next_r1_logit, next_n1_w, next_o1, next_r2_logit, next_n2_w, next_o2,
+                scratch_.wide_streams, u1, u2,
+                write_logit, retention_logit, cfg.wide_max_forget,
+                nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr,
                 total_rows, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_);
+            launch_glp_apply_graph_rows(
+                scratch_.wide_streams, cfg.num_residual_streams, cfg.dim, total_rows,
+                scratch_.d_glp_graph_batch, bi, GlpHookSite::RESIDUAL_POST, main_stream_);
+            if (next_r1_logit && next_o1) {
+                launch_wide_read_rmsnorm(scratch_.wide_streams, next_r1_logit, next_n1_w, next_o1,
+                                         total_rows, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_);
+            }
+            if (next_r2_logit && next_o2) {
+                launch_wide_read_rmsnorm(scratch_.wide_streams, next_r2_logit, next_n2_w, next_o2,
+                                         total_rows, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_);
+            }
+        };
+        if (blk.spec.ffn == FfnType::NONE) {
+            emit_post_layer_write_and_read(
+                scratch_.mixer_out, nullptr,
+                blk.attn_res.write_logit, blk.attn_res.retention_logit);
         } else {
             launch_wide_write_dual_read_rmsnorm(
                 scratch_.wide_streams, scratch_.mixer_out, nullptr,
@@ -8081,11 +8120,9 @@ void NemoChonkEngine::emit_trunk_dev_kernels(
                     launch_linear(lt_handle_, scratch_.ffn_inter, blk.dense_ffn.w2, scratch_.shared_out,
                                   scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
                 }
-                launch_wide_write_dual_read_rmsnorm(
-                    scratch_.wide_streams, scratch_.shared_out, nullptr,
-                    blk.ffn_res.write_logit, blk.ffn_res.retention_logit, cfg.wide_max_forget,
-                    next_r1_logit, next_n1_w, next_o1, next_r2_logit, next_n2_w, next_o2,
-                    total_rows, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_);
+                emit_post_layer_write_and_read(
+                    scratch_.shared_out, nullptr,
+                    blk.ffn_res.write_logit, blk.ffn_res.retention_logit);
             } else {
                 run_shared_expert(blk.moe, scratch_.normed_ffn, total_rows, scratch_.shared_out);
                 if (overlap_moe) {
@@ -8093,11 +8130,9 @@ void NemoChonkEngine::emit_trunk_dev_kernels(
                 } else {
                     run_routed_moe(blk.moe, scratch_.normed_b, total_rows, scratch_.routed_out, main_stream_);
                 }
-                launch_wide_write_dual_read_rmsnorm(
-                    scratch_.wide_streams, scratch_.shared_out, scratch_.routed_out,
-                    blk.ffn_res.write_logit, blk.ffn_res.retention_logit, cfg.wide_max_forget,
-                    next_r1_logit, next_n1_w, next_o1, next_r2_logit, next_n2_w, next_o2,
-                    total_rows, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_);
+                emit_post_layer_write_and_read(
+                    scratch_.shared_out, scratch_.routed_out,
+                    blk.ffn_res.write_logit, blk.ffn_res.retention_logit);
             }
         }
     }
@@ -11693,7 +11728,9 @@ void NemoChonkEngine::forward_trunk_lanes(
     const int64_t score_cap = static_cast<int64_t>(scratch_.max_score_rows) * slots_[lanes[0].slot_id].max_seq_len;
     const int graph_score_stride = static_cast<int>((score_cap / std::max(1, total_rows)) & ~int64_t(15));
     const bool any_lane_cv = lanes_have_any_cv(lanes, num_lanes);
-    const bool can_use_graph = allow_graph && trunk_graph_enabled_ && !any_lane_cv &&
+    uint32_t glp_site_mask = 0;
+    const bool glp_graph_ok = lanes_glp_graph_eligible(lanes, num_lanes, total_rows, glp_site_mask);
+    const bool can_use_graph = allow_graph && trunk_graph_enabled_ && glp_graph_ok &&
         (d_token_ids == scratch_.d_tokens) &&
         (out_final_hidden == scratch_.final_hidden) &&
         (total_rows >= 1 && total_rows <= 32) &&
@@ -11701,6 +11738,9 @@ void NemoChonkEngine::forward_trunk_lanes(
         (!long_ctx || max_valid_all <= graph_score_stride);
 
     if (can_use_graph) {
+        if (glp_site_mask != 0) {
+            upload_glp_graph_batch(lanes, num_lanes, total_rows);
+        }
         GdpRingLaneBatch& gb = *scratch_.h_pin_gdp_lane_batch;
         gb.num_lanes         = num_lanes;
         gb.n_gdp_layers      = cfg.n_gdp_layers();
@@ -11750,10 +11790,12 @@ void NemoChonkEngine::forward_trunk_lanes(
         if (!moe_small_dedup_warmed_ && total_rows >= 2) {
             emit_trunk_dev_kernels(num_lanes, max_rows, total_rows, long_ctx,
                                    scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT,
-                                   scratch_.d_dsa_shared_plan + Scratchpad::SMQA_TRUNK_SLOT);
+                                   scratch_.d_dsa_shared_plan + Scratchpad::SMQA_TRUNK_SLOT,
+                                   glp_site_mask);
             moe_small_dedup_warmed_ = true;
         } else {
-            uint64_t gkey = (static_cast<uint64_t>(num_lanes) << 24) |
+            uint64_t gkey = (static_cast<uint64_t>(glp_site_mask) << 40) |
+                            (static_cast<uint64_t>(num_lanes) << 24) |
                             (static_cast<uint64_t>(max_rows) << 16) |
                             (static_cast<uint64_t>(total_rows) << 4) |
                             (long_ctx ? 1ULL : 0ULL);
@@ -11765,7 +11807,8 @@ void NemoChonkEngine::forward_trunk_lanes(
                 NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
                 emit_trunk_dev_kernels(num_lanes, max_rows, total_rows, long_ctx,
                                        scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT,
-                                       scratch_.d_dsa_shared_plan + Scratchpad::SMQA_TRUNK_SLOT);
+                                       scratch_.d_dsa_shared_plan + Scratchpad::SMQA_TRUNK_SLOT,
+                                       glp_site_mask);
                 NC_CUDA_CHECK(cudaStreamEndCapture(main_stream_, &graph));
                 cudaGraphExec_t exec = nullptr;
                 NC_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
@@ -11810,7 +11853,7 @@ void NemoChonkEngine::forward_trunk_lanes(
     // Coordinated 4-Rank CUDA Graphs for Flash TP=4 (all 52 blocks + 92 GPU-doorbell RDMA collectives in 1 launch!)
     // Now covers BOTH short context (<= 2048) AND long context (> 2048) via scalar-exact 8-head DSA _dev kernels!
     const bool can_use_tp4_graph =
-        allow_graph && tp4_trunk_graph_enabled_ &&
+        allow_graph && tp4_trunk_graph_enabled_ && !any_lane_cv &&
         (!long_ctx || max_valid_all <= graph_score_stride) &&
         (d_token_ids == scratch_.d_tokens) &&
         (out_final_hidden == scratch_.final_hidden) &&
@@ -18503,13 +18546,18 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         const bool ext_long_ctx = (verify_max_valid > weights_.cfg.dsa_topk);
         const int64_t ext_score_cap = static_cast<int64_t>(scratch_.max_score_rows) * slots_[verify_lanes[0].slot_id].max_seq_len;
         const int ext_score_stride = static_cast<int>((ext_score_cap / std::max(1, total_rows)) & ~int64_t(15));
-        can_ext_graph = trunk_graph_enabled_ && !env_pv_telemetry && !any_tool_header_step && !any_cv_step &&
+        uint32_t ext_glp_site_mask = 0;
+        const bool ext_glp_graph_ok = lanes_glp_graph_eligible(verify_lanes.data(), B, total_rows, ext_glp_site_mask);
+        can_ext_graph = trunk_graph_enabled_ && !env_pv_telemetry && !any_tool_header_step && ext_glp_graph_ok &&
             (total_rows >= 1 && total_rows <= 32) &&
             (B >= 1 && B <= SmqaLaneBatch::MAX_LANES) &&
             (!ext_long_ctx || verify_max_valid <= ext_score_stride) &&
             (total_rows == 1 || moe_small_dedup_warmed_);
 
         if (can_ext_graph) {
+            if (ext_glp_site_mask != 0) {
+                upload_glp_graph_batch(verify_lanes.data(), B, total_rows);
+            }
             GdpRingLaneBatch& gb = *scratch_.h_pin_gdp_lane_batch;
             gb.num_lanes         = B;
             gb.n_gdp_layers      = weights_.cfg.n_gdp_layers();
@@ -18605,6 +18653,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                             (static_cast<uint64_t>(cur_p12 & 3) << 57) |
                             (static_cast<uint64_t>(cur_w2sx & 1) << 56) |
                             (static_cast<uint64_t>(cur_w1gy & 0xFF) << 48) |
+                            (static_cast<uint64_t>(ext_glp_site_mask & 3) << 45) |
                             (static_cast<uint64_t>(cur_w1s2 & 1) << 44) |
                             (static_cast<uint64_t>(cur_w2s4 & 1) << 43) |
                             (static_cast<uint64_t>(cur_sbex4 & 1) << 42) |
@@ -18660,7 +18709,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 launch_pack_verify_tokens(scratch_.d_verify_window, d_pack_map, scratch_.d_tokens, total_rows, main_stream_);
                 emit_trunk_dev_kernels(B, verify_max_rows, total_rows, ext_long_ctx,
                                        scratch_.d_smqa_lane_batch + Scratchpad::SMQA_TRUNK_SLOT,
-                                       scratch_.d_dsa_shared_plan + Scratchpad::SMQA_TRUNK_SLOT);
+                                       scratch_.d_dsa_shared_plan + Scratchpad::SMQA_TRUNK_SLOT,
+                                       ext_glp_site_mask);
                 launch_linear_f32_out(scratch_.final_hidden, weights_.lm_head,
                                       scratch_.logits_f32, total_rows, main_stream_);
                 launch_parallel_block_verify(

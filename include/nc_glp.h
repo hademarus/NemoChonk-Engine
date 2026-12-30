@@ -252,4 +252,57 @@ void launch_glp_bf16_add_inplace(
     int64_t n,
     cudaStream_t stream);
 
+// ---- Graph-safe static per-row/per-lane GLP descriptor table ----
+// Allocated once in device scratchpad and updated via a single H2D memcpy before
+// `cudaGraphLaunch`, allowing both pure-steered and mixed stock+steered batches to
+// replay inside captured decode CUDA graphs with 0-ULP no-op on stock lanes.
+struct GlpGraphLayerLane {
+    const float* d_dir;
+    const float* d_probe;
+    const float* d_biases;
+    const float* d_dir_scales;
+    const float* d_mod;
+    float        tau;
+    float        knee;
+    float        mod_bias;
+    uint8_t      active;
+    uint8_t      _pad[3];
+};
+
+struct GlpGraphBatch {
+    static constexpr int MAX_LAYERS = 64;
+    static constexpr int MAX_LANES  = 8;
+    static constexpr int MAX_ROWS   = 32;
+
+    int32_t row_lane[MAX_ROWS];
+    int32_t row_abs_pos[MAX_ROWS];
+
+    uint8_t lane_active[MAX_LANES];
+    uint8_t lane_site[MAX_LANES];          // GlpHookSite
+    uint8_t lane_conv[MAX_LANES];          // GlpStreamConvention
+    uint8_t lane_mode[MAX_LANES];          // 0=PROJECT, 1=ADD
+    uint8_t lane_clamp[MAX_LANES];         // 0=NONE, 1=RELU
+    uint8_t lane_preserve_norm[MAX_LANES]; // 0/1
+    uint8_t lane_decode_only[MAX_LANES];   // 0/1
+    uint8_t _pad_lane[MAX_LANES];
+
+    int32_t      lane_rank[MAX_LANES];
+    int32_t      lane_steer_from_pos[MAX_LANES];
+    float        lane_effective_alpha[MAX_LANES];
+    float        lane_mod_beta[MAX_LANES];
+    const float* lane_d_gate_scale[MAX_LANES];
+
+    uint8_t           layer_any_active[MAX_LAYERS];
+    GlpGraphLayerLane layer_lanes[MAX_LAYERS][MAX_LANES];
+};
+
+void launch_glp_apply_graph_rows(
+    __nv_bfloat16* buf,
+    int num_streams, int dim,
+    int total_rows,
+    const GlpGraphBatch* d_batch,
+    int layer_idx,
+    GlpHookSite site,
+    cudaStream_t stream);
+
 } // namespace nc

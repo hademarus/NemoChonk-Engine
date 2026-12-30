@@ -522,7 +522,8 @@ private:
     // Roll back GDP conv/ssm states to snapshot slot `accepted_idx` (0..T-1)
     void emit_trunk_dev_kernels(int num_lanes, int max_rows, int total_rows, bool long_ctx,
                                 const SmqaLaneBatch* d_smqa_batch,
-                                const DsaSharedPlan* d_dsa_plan = nullptr);
+                                const DsaSharedPlan* d_dsa_plan = nullptr,
+                                uint32_t glp_site_mask = 0);
     void emit_trunk_dev_kernels_flash_tp(int num_lanes, int max_rows, int total_rows, bool long_ctx,
                                          const SmqaLaneBatch* d_smqa_batch);
     void emit_mtp_dev_kernels_flash_tp(int B_d, bool long_ctx, const SmqaLaneBatch* d_smqa_batch,
@@ -642,6 +643,8 @@ private:
     bool slot_needs_residual_hook(int bi, int slot_idx) const;
     bool lanes_need_site_hook(int bi, GlpHookSite site, const SpecLane* lanes, int num_lanes) const;
     bool lanes_have_any_cv(const SpecLane* lanes, int num_lanes) const;
+    bool lanes_glp_graph_eligible(const SpecLane* lanes, int num_lanes, int total_rows, uint32_t& site_mask_out) const;
+    void upload_glp_graph_batch(const SpecLane* lanes, int num_lanes, int total_rows);
     void wide_write_hook_and_read_single(
         int bi, __nv_bfloat16* wide_buf, const __nv_bfloat16* u1, const __nv_bfloat16* u2,
         const __nv_bfloat16* write_logit, const __nv_bfloat16* retention_logit,
@@ -895,6 +898,8 @@ private:
         GdpRingLaneBatch* h_pin_gdp_lane_batch = nullptr; // pinned [1]
         SmqaLaneBatch*    h_pin_smqa_lane_batch= nullptr; // pinned [7]
         DsaSharedPlan*    h_pin_dsa_shared_plan= nullptr; // pinned [5] Round 10 P1-C
+        GlpGraphBatch*    d_glp_graph_batch    = nullptr; // device [1] graph-safe GLP batch table
+        GlpGraphBatch*    h_pin_glp_graph_batch= nullptr; // pinned [1] graph-safe GLP batch table
 
         int max_score_rows           = 16;
         // Round 9 W1B: Zero admission cudaMalloc + Resumable PrefillCursor (36 MiB) + Persistent Vision Embed Slab

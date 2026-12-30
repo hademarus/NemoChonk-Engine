@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -267,6 +268,103 @@ bool NemoChonkEngine::lanes_have_any_cv(const SpecLane* lanes, int num_lanes) co
         if (slots_[lanes[l].slot_id].active_cv.active()) return true;
     }
     return false;
+}
+
+bool NemoChonkEngine::lanes_glp_graph_eligible(
+    const SpecLane* lanes, int num_lanes, int total_rows, uint32_t& site_mask_out) const
+{
+    site_mask_out = 0;
+    const int n_blocks = static_cast<int>(weights_.blocks.size());
+    bool any_cv = false;
+    for (int l = 0; l < num_lanes; ++l) {
+        const auto& st = slots_[lanes[l].slot_id];
+        if (!st.active_cv.active()) continue;
+        any_cv = true;
+        const auto& cv = *st.active_cv.cv;
+        // Prompt-latched gate must already have been evaluated during prefill.
+        if (cv.gate_layer >= 0 && !st.cv_gate_evaluated) return false;
+        if (cv.hook_site == GlpHookSite::RESIDUAL_POST) {
+            site_mask_out |= 1u;
+        } else if (cv.hook_site == GlpHookSite::ATTN_PRE_RESIDUAL) {
+            site_mask_out |= 2u;
+        } else {
+            // FFN_PRE_RESIDUAL falls back cleanly to eager path
+            return false;
+        }
+    }
+    if (!any_cv) return true;
+    if (!scratch_.d_glp_graph_batch || !scratch_.h_pin_glp_graph_batch) return false;
+    if (n_blocks > GlpGraphBatch::MAX_LAYERS ||
+        num_lanes > GlpGraphBatch::MAX_LANES ||
+        total_rows > GlpGraphBatch::MAX_ROWS) {
+        return false;
+    }
+    return true;
+}
+
+void NemoChonkEngine::upload_glp_graph_batch(
+    const SpecLane* lanes, int num_lanes, int total_rows)
+{
+    const int n_blocks = static_cast<int>(weights_.blocks.size());
+    GlpGraphBatch& gb = *scratch_.h_pin_glp_graph_batch;
+    const size_t copy_bytes =
+        offsetof(GlpGraphBatch, layer_lanes) +
+        static_cast<size_t>(n_blocks) * sizeof(gb.layer_lanes[0]);
+    std::memset(&gb, 0, copy_bytes);
+    for (int r = 0; r < GlpGraphBatch::MAX_ROWS; ++r) {
+        gb.row_lane[r] = -1;
+    }
+
+    for (int l = 0; l < num_lanes; ++l) {
+        const auto& ln = lanes[l];
+        for (int i = 0; i < ln.rows; ++i) {
+            int r = ln.row0 + i;
+            if (r >= 0 && r < total_rows && r < GlpGraphBatch::MAX_ROWS) {
+                gb.row_lane[r]    = l;
+                gb.row_abs_pos[r] = ln.start_pos + i;
+            }
+        }
+        const auto& st = slots_[ln.slot_id];
+        if (!st.active_cv.active()) continue;
+        const auto& cv = *st.active_cv.cv;
+
+        gb.lane_active[l]          = 1;
+        gb.lane_site[l]            = static_cast<uint8_t>(cv.hook_site);
+        gb.lane_conv[l]            = static_cast<uint8_t>(cv.stream_convention);
+        gb.lane_mode[l]            = (cv.mode == GlpMode::ADD) ? 1 : 0;
+        gb.lane_clamp[l]           = (cv.clamp == GlpClamp::RELU) ? 1 : 0;
+        gb.lane_preserve_norm[l]   = cv.preserve_norm ? 1 : 0;
+        gb.lane_decode_only[l]     = (cv.apply_scope == GlpApplyScope::DECODE_ONLY) ? 1 : 0;
+        gb.lane_rank[l]            = cv.rank;
+        gb.lane_steer_from_pos[l]  = st.cv_steer_from_pos;
+        gb.lane_effective_alpha[l] = st.active_cv.effective_alpha;
+        gb.lane_mod_beta[l]        = cv.mod_beta;
+        gb.lane_d_gate_scale[l]    = (cv.gate_layer >= 0) ? st.d_gate_scale : nullptr;
+
+        for (int bi : cv.sorted_layers) {
+            if (bi < 0 || bi >= n_blocks) continue;
+            const auto* ld = cv.find_layer(bi);
+            if (!ld) continue;
+            GlpGraphLayerLane& dst = gb.layer_lanes[bi][l];
+            dst.d_dir        = ld->d_dir;
+            dst.d_probe      = ld->d_probe;
+            dst.d_biases     = ld->d_biases;
+            dst.d_dir_scales = ld->d_dir_scales;
+            dst.d_mod        = ld->d_mod;
+            dst.tau          = ld->tau;
+            dst.knee         = ld->knee;
+            dst.mod_bias     = ld->mod_bias;
+            dst.active       = 1;
+            gb.layer_any_active[bi] = 1;
+        }
+    }
+
+    NC_CUDA_CHECK(cudaMemcpyAsync(
+        scratch_.d_glp_graph_batch,
+        scratch_.h_pin_glp_graph_batch,
+        copy_bytes,
+        cudaMemcpyHostToDevice,
+        main_stream_));
 }
 
 void NemoChonkEngine::wide_write_hook_and_read_single(

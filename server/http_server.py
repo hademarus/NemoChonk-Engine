@@ -29,7 +29,21 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("RAYON_NUM_THREADS", "1")
 
-from tekken_tokenizer import IMAGE_FORMATS, TekkenTokenizer, legacy_tool_calls, new_call_id, split_think_prefix
+from tekken_tokenizer import (IMAGE_FORMATS, TekkenTokenizer, legacy_tool_calls, new_call_id,
+                              split_reasoning_and_tools, split_think_prefix)
+from jev_api import (
+    JevValidationError,
+    OptionTokenCache,
+    _build_chat_token_logprob,
+    _decode_single_token,
+    build_chat_logprobs_for_tokens,
+    build_completion_logprobs_for_tokens,
+    fast_single_token_logprobs,
+    handle_decisions,
+    handle_systemone,
+    parse_chat_logprobs_params,
+    parse_completion_logprobs_param,
+)
 
 
 class ShmImageRingClient:
@@ -936,6 +950,8 @@ def make_handler(
     shm_ring: ShmImageRingClient | None = None,
     max_output_tokens: int | None = None,
 ):
+    jev_token_cache = OptionTokenCache(tokenizer)
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         disable_nagle_algorithm = True
@@ -1237,6 +1253,8 @@ def make_handler(
                 "/v1/messages",
                 "/tokenize",
                 "/v1/tokenize",
+                "/v1/systemone",
+                "/v1/decisions",
                 "/v1/diagnostics/control_vectors",
                 "/v1/diagnostics/capture",
                 "/v1/diagnostics/logprobs",
@@ -1278,6 +1296,10 @@ def make_handler(
                 self._handle_anthropic_messages(body)
             elif path in ("/tokenize", "/v1/tokenize"):
                 self._handle_tokenize(body)
+            elif path == "/v1/systemone":
+                self._handle_systemone(body)
+            elif path == "/v1/decisions":
+                self._handle_decisions(body)
             elif path == "/v1/diagnostics/capture":
                 self._handle_diag_capture(body)
             elif path == "/v1/diagnostics/logprobs":
@@ -1298,12 +1320,19 @@ def make_handler(
 
         def _handle_chat(self, body: dict[str, Any]) -> None:
             constraint_err = _validate_chat_constraints(body)
+            want_logprobs, top_logprobs, lp_err = parse_chat_logprobs_params(body)
+            if constraint_err is None and lp_err is not None:
+                constraint_err = lp_err
+            if constraint_err is None and want_logprobs and body.get("stream", False):
+                constraint_err = ("logprobs", "logprobs with stream=true is not currently supported.")
             forced = None
             if constraint_err is None:
                 try:
                     forced = tokenizer.forced_tool(body.get("tool_choice"), body.get("tools"))
                 except ValueError as exc:
                     constraint_err = ("tool_choice", str(exc))
+            if constraint_err is None and want_logprobs and forced is not None:
+                constraint_err = ("logprobs", "logprobs with forced tool_choice is not currently supported.")
             messages = body.get("messages")
             if constraint_err is None and (not isinstance(messages, list) or len(messages) == 0):
                 self._send_json(
@@ -1497,8 +1526,84 @@ def make_handler(
                 if cv_spec:
                     req["control_vector"] = cv_spec
 
+                if want_logprobs and img_descs:
+                    self._send_json(
+                        400,
+                        {
+                            "error": {
+                                "message": "logprobs with image inputs is not currently supported.",
+                                "type": "invalid_request_error",
+                                "param": "logprobs",
+                                "code": "unsupported_parameter",
+                            }
+                        },
+                    )
+                    return
+
                 req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
                 created = int(time.time())
+
+                # Single-pass fast path for max_tokens=1 greedy logprobs (standard Jev/OpenDecisions pattern)
+                if (
+                    want_logprobs
+                    and not body.get("stream", False)
+                    and not forced
+                    and not img_descs
+                    and not open_think
+                    and int(max_toks) == 1
+                    and req["temperature"] == 0.0
+                ):
+                    chosen_id, chosen_lp, top_ids, top_lps = fast_single_token_logprobs(
+                        client,
+                        tokenizer,
+                        prompt_ids,
+                        top_k=max(1, top_logprobs),
+                        cv_spec=cv_spec or "",
+                    )
+                    if chosen_id == tokenizer.eos_id or chosen_id == no_call:
+                        content_fast = ""
+                        finish_fast = "stop"
+                        lp_entries_fast: list[dict[str, Any]] = []
+                        g_fast = 0
+                    else:
+                        content_fast = tokenizer.decode_ids([chosen_id], skip_special=False)
+                        finish_fast = "length"
+                        if stop_seqs and content_fast:
+                            content_fast, matched_stop = _find_stop_sequence(content_fast, stop_seqs)
+                            if matched_stop is not None:
+                                finish_fast = "stop"
+                        lp_entries_fast = [
+                            _build_chat_token_logprob(
+                                tokenizer, chosen_id, chosen_lp, top_ids, top_lps, top_logprobs
+                            )
+                        ]
+                        g_fast = 1
+                    p_fast = len(prompt_ids)
+                    self._send_json(
+                        200,
+                        {
+                            "id": req_id,
+                            "object": "chat.completion",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "message": {"role": "assistant", "content": content_fast},
+                                    "logprobs": {"content": lp_entries_fast},
+                                    "finish_reason": finish_fast,
+                                }
+                            ],
+                            "usage": {
+                                "prompt_tokens": p_fast,
+                                "completion_tokens": g_fast,
+                                "total_tokens": p_fast + g_fast,
+                                "prompt_tokens_details": {"cached_tokens": 0},
+                                "completion_tokens_details": {"reasoning_tokens": 0},
+                            },
+                        },
+                    )
+                    return
 
                 # Buffer forced calls until validated, including for SSE clients.
                 # Once headers have been sent we can't return a clean HTTP error.
@@ -1835,6 +1940,21 @@ def make_handler(
                     events = f"data: {json.dumps(first)}\n\ndata: {json.dumps(last)}\n\ndata: [DONE]\n\n"
                     self._send_text(200, events, "text/event-stream")
                     return
+                choice_obj: dict[str, Any] = {
+                    "index": 0,
+                    "message": msg,
+                    "finish_reason": ("tool_calls" if tool_calls else "stop") if saw_eos else "length",
+                }
+                if want_logprobs:
+                    choice_obj["logprobs"] = build_chat_logprobs_for_tokens(
+                        client,
+                        tokenizer,
+                        prompt_ids,
+                        gen_ids,
+                        top_k=top_logprobs,
+                        cv_spec=cv_spec or "",
+                        skip_leading_think=not open_think,
+                    )
                 self._send_json(
                     200,
                     {
@@ -1842,13 +1962,7 @@ def make_handler(
                         "object": "chat.completion",
                         "created": created,
                         "model": model_name,
-                        "choices": [
-                            {
-                                "index": 0,
-                                "message": msg,
-                                "finish_reason": ("tool_calls" if tool_calls else "stop") if saw_eos else "length",
-                            }
-                        ],
+                        "choices": [choice_obj],
                         "usage": usage,
                         "nemochonk_metrics": _nemochonk_metrics(stats, c_toks),
                     },
@@ -2773,9 +2887,77 @@ def make_handler(
             except Exception as exc:
                 self._send_json(500, {"error": str(exc)})
 
+        def _handle_systemone(self, body: dict[str, Any]) -> None:
+            cv_spec, cv_err = self._resolve_request_cv(body)
+            if cv_err is not None:
+                self._send_json(cv_err[0], {"error": {"message": cv_err[1], "type": "invalid_request_error"}})
+                return
+            try:
+                res = handle_systemone(
+                    body,
+                    client=client,
+                    tokenizer=tokenizer,
+                    token_cache=jev_token_cache,
+                    model_name=model_name,
+                    cv_spec=cv_spec or "",
+                )
+                self._send_json(200, res)
+            except JevValidationError as exc:
+                err_obj: dict[str, Any] = {
+                    "message": str(exc),
+                    "type": "invalid_request_error",
+                    "code": exc.code,
+                }
+                if exc.param is not None:
+                    err_obj["param"] = exc.param
+                self._send_json(400, {"error": err_obj})
+            except Exception as exc:
+                self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+
+        def _handle_decisions(self, body: dict[str, Any]) -> None:
+            cv_spec, cv_err = self._resolve_request_cv(body)
+            if cv_err is not None:
+                self._send_json(cv_err[0], {"error": {"message": cv_err[1], "type": "invalid_request_error"}})
+                return
+            try:
+                res = handle_decisions(
+                    body,
+                    client=client,
+                    tokenizer=tokenizer,
+                    token_cache=jev_token_cache,
+                    model_name=model_name,
+                    cv_spec=cv_spec or "",
+                )
+                self._send_json(200, res)
+            except JevValidationError as exc:
+                err_obj: dict[str, Any] = {
+                    "message": str(exc),
+                    "type": "invalid_request_error",
+                    "code": exc.code,
+                }
+                if exc.param is not None:
+                    err_obj["param"] = exc.param
+                self._send_json(400, {"error": err_obj})
+            except Exception as exc:
+                self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+
         def _handle_completion(self, body: dict[str, Any]) -> None:
             sse_open = False
             try:
+                comp_logprobs, lp_err = parse_completion_logprobs_param(body)
+                if lp_err is not None:
+                    self._send_json(
+                        400,
+                        {
+                            "error": {
+                                "message": lp_err[1],
+                                "type": "invalid_request_error",
+                                "param": lp_err[0],
+                                "code": "invalid_value",
+                            }
+                        },
+                    )
+                    return
                 cv_spec, cv_err = self._resolve_request_cv(body)
                 if cv_err is not None:
                     self._send_json(cv_err[0], {"error": {"message": cv_err[1], "type": "invalid_request_error"}})
@@ -3069,6 +3251,70 @@ def make_handler(
                         _write_sse(b"data: [DONE]\n\n")
                     return
 
+                if comp_logprobs is not None and max_toks == 1 and req["temperature"] == 0.0:
+                    chosen_id, chosen_lp, top_ids, top_lps = fast_single_token_logprobs(
+                        client,
+                        tokenizer,
+                        prompt_ids,
+                        top_k=max(1, comp_logprobs),
+                        cv_spec=cv_spec or "",
+                    )
+                    if chosen_id in stop_ids:
+                        text_fast = ""
+                        reason_fast = "stop"
+                        lp_fast: dict[str, Any] = {
+                            "tokens": [],
+                            "token_logprobs": [],
+                            "top_logprobs": [],
+                            "text_offset": [],
+                        }
+                        g_fast = 0
+                    else:
+                        tok_str, _ = _decode_single_token(tokenizer, chosen_id)
+                        text_fast = tok_str
+                        reason_fast = "length"
+                        for ss in stop_seqs:
+                            idx_s = text_fast.find(ss)
+                            if idx_s >= 0:
+                                text_fast = text_fast[:idx_s]
+                                reason_fast = "stop"
+                        top_map: dict[str, float] = {}
+                        for ktid, klp in list(zip(top_ids, top_lps))[: max(0, comp_logprobs)]:
+                            ks, _ = _decode_single_token(tokenizer, int(ktid))
+                            if ks not in top_map:
+                                top_map[ks] = float(klp)
+                        lp_fast = {
+                            "tokens": [tok_str],
+                            "token_logprobs": [float(chosen_lp)],
+                            "top_logprobs": [top_map],
+                            "text_offset": [0],
+                        }
+                        g_fast = 1
+                    p_fast = len(prompt_ids)
+                    self._send_json(
+                        200,
+                        {
+                            "id": cmpl_id,
+                            "object": "text_completion",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "text": text_fast,
+                                    "logprobs": lp_fast,
+                                    "finish_reason": reason_fast,
+                                }
+                            ],
+                            "usage": {
+                                "prompt_tokens": p_fast,
+                                "completion_tokens": g_fast,
+                                "total_tokens": p_fast + g_fast,
+                            },
+                        },
+                    )
+                    return
+
                 gen_ids: list[int] = []
                 stats = {}
                 last_token: int | None = None
@@ -3109,6 +3355,16 @@ def make_handler(
                     if (not stopped_by_seq and g_toks >= max_toks and last_token != 2 and last_token not in stop_ids)
                     else "stop"
                 )
+                comp_choice: dict[str, Any] = {"index": 0, "text": text, "finish_reason": reason}
+                if comp_logprobs is not None:
+                    comp_choice["logprobs"] = build_completion_logprobs_for_tokens(
+                        client,
+                        tokenizer,
+                        prompt_ids,
+                        gen_ids,
+                        top_k=comp_logprobs,
+                        cv_spec=cv_spec or "",
+                    )
                 self._send_json(
                     200,
                     {
@@ -3116,7 +3372,7 @@ def make_handler(
                         "object": "text_completion",
                         "created": created,
                         "model": model_name,
-                        "choices": [{"index": 0, "text": text, "finish_reason": reason}],
+                        "choices": [comp_choice],
                         "usage": {
                             "prompt_tokens": p_toks,
                             "completion_tokens": g_toks,

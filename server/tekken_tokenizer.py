@@ -602,8 +602,11 @@ class TekkenTokenizer:
         )
         tok_map: dict[str, int] = {}
         for st in special_tokens:
-            sid = self.special_id(st)
-            if sid >= 0:
+            try:
+                sid = self.special_id(st)
+            except Exception:
+                sid = -1
+            if isinstance(sid, int) and sid >= 0:
                 tok_map[st] = sid
         if not tok_map:
             ids = self.encode_text(text)

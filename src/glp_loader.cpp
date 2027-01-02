@@ -829,48 +829,27 @@ std::shared_ptr<GlpControlVector> load_glp_control_vector(
         cv->clamp_tau = static_cast<float>(kvs["glp.clamp_tau"].as_double());
     }
 
-    std::string scope_glp, scope_cv;
     if (has_key("glp.apply_scope")) {
         if (kvs["glp.apply_scope"].type != GgufType::STRING) { err_out = "glp.apply_scope must be string"; return nullptr; }
-        scope_glp = kvs["glp.apply_scope"].str;
+        const std::string& eff_scope = kvs["glp.apply_scope"].str;
+        if (eff_scope == "all") cv->apply_scope = GlpApplyScope::ALL;
+        else if (eff_scope == "decode_only") cv->apply_scope = GlpApplyScope::DECODE_ONLY;
+        else { err_out = "Unknown glp.apply_scope: " + eff_scope; return nullptr; }
+    } else {
+        cv->apply_scope = GlpApplyScope::ALL;
     }
-    if (has_key("controlvector.apply_scope")) {
-        if (kvs["controlvector.apply_scope"].type != GgufType::STRING) { err_out = "controlvector.apply_scope must be string"; return nullptr; }
-        scope_cv = kvs["controlvector.apply_scope"].str;
-    }
-    if (!scope_glp.empty() && !scope_cv.empty() && scope_glp != scope_cv) {
-        err_out = "Conflicting glp.apply_scope and controlvector.apply_scope";
-        return nullptr;
-    }
-    std::string eff_scope = !scope_glp.empty() ? scope_glp : (!scope_cv.empty() ? scope_cv : "all");
-    if (eff_scope == "all") cv->apply_scope = GlpApplyScope::ALL;
-    else if (eff_scope == "decode_only") cv->apply_scope = GlpApplyScope::DECODE_ONLY;
-    else { err_out = "Unknown apply_scope: " + eff_scope; return nullptr; }
 
-    bool has_pn_glp = has_key("glp.preserve_norm");
-    bool has_pn_cv  = has_key("controlvector.preserve_norm");
-    bool pn_glp = false, pn_cv = false;
-    if (has_pn_glp) {
+    if (has_key("glp.preserve_norm")) {
         if (kvs["glp.preserve_norm"].type != GgufType::BOOL) {
             err_out = "glp.preserve_norm must be strict bool";
             return nullptr;
         }
-        pn_glp = kvs["glp.preserve_norm"].b;
+        cv->preserve_norm = kvs["glp.preserve_norm"].b;
+    } else {
+        cv->preserve_norm = false;
     }
-    if (has_pn_cv) {
-        if (kvs["controlvector.preserve_norm"].type != GgufType::BOOL) {
-            err_out = "controlvector.preserve_norm must be strict bool";
-            return nullptr;
-        }
-        pn_cv = kvs["controlvector.preserve_norm"].b;
-    }
-    if (has_pn_glp && has_pn_cv && pn_glp != pn_cv) {
-        err_out = "Conflicting glp.preserve_norm and controlvector.preserve_norm";
-        return nullptr;
-    }
-    cv->preserve_norm = has_pn_glp ? pn_glp : (has_pn_cv ? pn_cv : false);
     if (cv->preserve_norm && cv->mode == GlpMode::ADD) {
-        err_out = "preserve_norm=true is invalid with glp.mode=add";
+        err_out = "glp.preserve_norm=true is invalid with glp.mode=add";
         return nullptr;
     }
 
@@ -880,17 +859,22 @@ std::shared_ptr<GlpControlVector> load_glp_control_vector(
             err_out = "glp.response_knee must be finite >= 0.0";
             return nullptr;
         }
-        if (cv->mode != GlpMode::PROJECT && kvs["glp.response_knee"].as_double() > 0.0) {
-            err_out = "glp.response_knee requires glp.mode=project";
-            return nullptr;
+        if (kvs["glp.response_knee"].as_double() > 0.0) {
+            if (cv->mode != GlpMode::PROJECT) {
+                err_out = "glp.response_knee > 0 requires glp.mode=project";
+                return nullptr;
+            }
+            if (cv->clamp != GlpClamp::RELU) {
+                err_out = "glp.response_knee > 0 requires glp.clamp=relu";
+                return nullptr;
+            }
         }
         cv->response_knee = static_cast<float>(kvs["glp.response_knee"].as_double());
     }
 
     int detected_rank = -1;
     std::map<int, std::vector<float>> raw_dirs;
-    Sha256 dir_sha;
-    Sha256 unified_sha;
+    Sha256 content_sha;
 
     for (const auto& kv : dir_tensors) {
         int L = kv.first;
@@ -941,8 +925,7 @@ std::shared_ptr<GlpControlVector> load_glp_control_vector(
             return nullptr;
         }
 
-        dir_sha.update(vals.data(), vals.size() * sizeof(float));
-        unified_sha.update(vals.data(), vals.size() * sizeof(float));
+        content_sha.update(vals.data(), vals.size() * sizeof(float));
         raw_dirs[L] = std::move(vals);
         cv->sorted_layers.push_back(L);
     }
@@ -1014,33 +997,126 @@ std::shared_ptr<GlpControlVector> load_glp_control_vector(
                 }
             }
             probe_sha.update(pvals.data(), pvals.size() * sizeof(float));
-            unified_sha.update(pvals.data(), pvals.size() * sizeof(float));
+            content_sha.update(pvals.data(), pvals.size() * sizeof(float));
             raw_probes[L] = std::move(pvals);
         }
     }
 
-    std::string calc_dir_sha     = dir_sha.hex();
-    std::string calc_unified_sha = unified_sha.hex();
-    std::string calc_probe_sha   = probe_tensors.empty() ? "" : probe_sha.hex();
-    cv->content_sha256 = calc_dir_sha;
-    cv->probe_sha256   = calc_probe_sha;
+    std::string calc_probe_sha = probe_tensors.empty() ? "" : probe_sha.hex();
+    cv->probe_sha256 = calc_probe_sha;
+    if (has_key("glp.probe_sha256")) {
+        if (kvs["glp.probe_sha256"].type != GgufType::STRING || kvs["glp.probe_sha256"].str != calc_probe_sha) {
+            err_out = "glp.probe_sha256 mismatch";
+            return nullptr;
+        }
+    }
 
+    // Parse and validate v6 gate.* and mod.* tensors before finalizing canonical grouped content_sha256
+    std::vector<float> gate_vec_host;
+    if (gate_tensors.size() > 1) {
+        err_out = "At most one gate.<L> tensor is allowed";
+        return nullptr;
+    }
+    if (!gate_tensors.empty()) {
+        if (cv->apply_scope != GlpApplyScope::DECODE_ONLY) {
+            err_out = "gate.<L> requires glp.apply_scope=decode_only";
+            return nullptr;
+        }
+        int gl = gate_tensors.begin()->first;
+        const auto& gti = *gate_tensors.begin()->second;
+        if (gl < 0 || gl >= model_num_layers) {
+            err_out = "gate." + std::to_string(gl) + " out of layer bounds";
+            return nullptr;
+        }
+        if (gl > cv->sorted_layers.front()) {
+            err_out = "gate." + std::to_string(gl) + " must be <= min(direction.* layers) (" +
+                      std::to_string(cv->sorted_layers.front()) + ")";
+            return nullptr;
+        }
+        if (has_key("glp.gate_layer")) {
+            if (!kvs["glp.gate_layer"].is_int() || kvs["glp.gate_layer"].as_int() != gl) {
+                err_out = "glp.gate_layer does not match gate.<L> tensor";
+                return nullptr;
+            }
+        }
+        if (gti.dims.size() != 1 || static_cast<int>(gti.dims[0]) != expected_width) {
+            err_out = "gate." + std::to_string(gl) + " must be 1D of width " + std::to_string(expected_width);
+            return nullptr;
+        }
+        if (!read_tensor_f32(data_base, data_size, gti, gate_vec_host, err_out)) return nullptr;
+        content_sha.update(gate_vec_host.data(), gate_vec_host.size() * sizeof(float));
+        cv->gate_layer = gl;
+        for (const char* gk : {"glp.gate_bias", "glp.gate_beta", "glp.gate_floor", "glp.gate_ceil"}) {
+            if (has_key(gk) && !kvs[gk].is_num()) {
+                err_out = std::string(gk) + " must be numeric";
+                return nullptr;
+            }
+        }
+        if (has_key("glp.gate_bias"))  cv->gate_bias  = static_cast<float>(kvs["glp.gate_bias"].as_double());
+        if (has_key("glp.gate_beta"))  cv->gate_beta  = static_cast<float>(kvs["glp.gate_beta"].as_double());
+        if (has_key("glp.gate_floor")) cv->gate_floor = static_cast<float>(kvs["glp.gate_floor"].as_double());
+        if (has_key("glp.gate_ceil"))  cv->gate_ceil  = static_cast<float>(kvs["glp.gate_ceil"].as_double());
+        if (!std::isfinite(cv->gate_bias) || !std::isfinite(cv->gate_beta) || cv->gate_beta < 0.0f ||
+            !std::isfinite(cv->gate_floor) || !std::isfinite(cv->gate_ceil) ||
+            cv->gate_floor < 0.0f || cv->gate_ceil > 1.0f || cv->gate_floor > cv->gate_ceil) {
+            err_out = "Invalid glp.gate_* parameters";
+            return nullptr;
+        }
+    } else {
+        for (const char* gk : {"glp.gate_layer", "glp.gate_bias", "glp.gate_beta", "glp.gate_floor", "glp.gate_ceil"}) {
+            if (has_key(gk)) {
+                err_out = std::string("Orphan ") + gk + " metadata without gate.<L> tensor";
+                return nullptr;
+            }
+        }
+    }
+
+    std::map<int, std::vector<float>> raw_mods;
+    if (mod_tensors.empty()) {
+        if (has_key("glp.mod_beta") || has_key("glp.mod_biases")) {
+            err_out = "Orphan glp.mod_beta / glp.mod_biases metadata without mod.<L> tensors";
+            return nullptr;
+        }
+    } else {
+        if (cv->mode != GlpMode::PROJECT) { err_out = "mod.* tensors require glp.mode=project"; return nullptr; }
+        if (has_key("glp.mod_beta")) {
+            if (!kvs["glp.mod_beta"].is_num() || !std::isfinite(kvs["glp.mod_beta"].as_double()) ||
+                kvs["glp.mod_beta"].as_double() < 0.0) {
+                err_out = "Invalid glp.mod_beta";
+                return nullptr;
+            }
+            cv->mod_beta = static_cast<float>(kvs["glp.mod_beta"].as_double());
+        }
+        for (const auto& kv : mod_tensors) {
+            int L = kv.first;
+            if (dir_tensors.find(L) == dir_tensors.end()) {
+                err_out = "mod." + std::to_string(L) + " must exist in direction.*";
+                return nullptr;
+            }
+            const auto& mti = *kv.second;
+            if (mti.dims.size() != 1 || static_cast<int>(mti.dims[0]) != expected_width) {
+                err_out = "mod." + std::to_string(L) + " must be 1D of width " + std::to_string(expected_width);
+                return nullptr;
+            }
+            std::vector<float> mvals;
+            if (!read_tensor_f32(data_base, data_size, mti, mvals, err_out)) return nullptr;
+            content_sha.update(mvals.data(), mvals.size() * sizeof(float));
+            raw_mods[L] = std::move(mvals);
+        }
+    }
+
+    // Canonical grouped glp.content_sha256 = sha256(directions || probes || gate || mod)
+    std::string calc_content_sha = content_sha.hex();
+    cv->content_sha256 = calc_content_sha;
     if (has_key("glp.content_sha256")) {
         if (kvs["glp.content_sha256"].type != GgufType::STRING) {
             err_out = "glp.content_sha256 must be string";
             return nullptr;
         }
         const std::string& exp = kvs["glp.content_sha256"].str;
-        bool ok_hash = (exp == calc_dir_sha) || (!probe_tensors.empty() && exp == calc_unified_sha);
-        if (!ok_hash) {
+        if (exp != calc_content_sha) {
             err_out = "glp.content_sha256 mismatch (file=" + exp.substr(0, 16) +
-                      ", calc=" + calc_dir_sha.substr(0, 16) + ")";
-            return nullptr;
-        }
-    }
-    if (has_key("glp.probe_sha256")) {
-        if (kvs["glp.probe_sha256"].type != GgufType::STRING || kvs["glp.probe_sha256"].str != calc_probe_sha) {
-            err_out = "glp.probe_sha256 mismatch";
+                      ", calc=" + calc_content_sha.substr(0, 16) + ")";
             return nullptr;
         }
     }
@@ -1178,76 +1254,24 @@ std::shared_ptr<GlpControlVector> load_glp_control_vector(
             !check_layer_subset(layer_knees_map, "glp.layer_knees")) return nullptr;
         for (const auto& kv : layer_knees_map) {
             if (kv.second < 0.0) { err_out = "Negative knee in glp.layer_knees"; return nullptr; }
+            if (kv.second > 0.0 && cv->clamp != GlpClamp::RELU) {
+                err_out = "glp.layer_knees > 0 requires glp.clamp=relu";
+                return nullptr;
+            }
         }
-    }
-
-    std::vector<float> gate_vec_host;
-    if (gate_tensors.size() > 1) {
-        err_out = "At most one gate.<L> tensor is allowed";
-        return nullptr;
-    }
-    if (!gate_tensors.empty()) {
-        int gl = gate_tensors.begin()->first;
-        const auto& gti = *gate_tensors.begin()->second;
-        if (gl < 0 || gl >= model_num_layers) {
-            err_out = "gate." + std::to_string(gl) + " out of layer bounds";
-            return nullptr;
-        }
-        if (has_key("glp.gate_layer") && kvs["glp.gate_layer"].as_int() != gl) {
-            err_out = "glp.gate_layer does not match gate.<L> tensor";
-            return nullptr;
-        }
-        if (gti.dims.size() != 1 || static_cast<int>(gti.dims[0]) != expected_width) {
-            err_out = "gate." + std::to_string(gl) + " must be 1D of width " + std::to_string(expected_width);
-            return nullptr;
-        }
-        if (!read_tensor_f32(data_base, data_size, gti, gate_vec_host, err_out)) return nullptr;
-        cv->gate_layer = gl;
-        if (has_key("glp.gate_bias"))  cv->gate_bias  = static_cast<float>(kvs["glp.gate_bias"].as_double());
-        if (has_key("glp.gate_beta"))  cv->gate_beta  = static_cast<float>(kvs["glp.gate_beta"].as_double());
-        if (has_key("glp.gate_floor")) cv->gate_floor = static_cast<float>(kvs["glp.gate_floor"].as_double());
-        if (has_key("glp.gate_ceil"))  cv->gate_ceil  = static_cast<float>(kvs["glp.gate_ceil"].as_double());
-        if (!std::isfinite(cv->gate_bias) || !std::isfinite(cv->gate_beta) || cv->gate_beta < 0.0f ||
-            !std::isfinite(cv->gate_floor) || !std::isfinite(cv->gate_ceil) ||
-            cv->gate_floor < 0.0f || cv->gate_ceil > 1.0f || cv->gate_floor > cv->gate_ceil) {
-            err_out = "Invalid glp.gate_* parameters";
-            return nullptr;
-        }
-        if (!upload_f32(gate_vec_host, cv->d_gate_vec, err_out)) return nullptr;
-    } else if (has_key("glp.gate_layer")) {
-        err_out = "glp.gate_layer set without matching gate.<L> tensor";
-        return nullptr;
-    }
-
-    std::map<int, std::vector<float>> raw_mods;
-    if (has_key("glp.mod_beta")) {
-        if (!kvs["glp.mod_beta"].is_num() || !std::isfinite(kvs["glp.mod_beta"].as_double()) ||
-            kvs["glp.mod_beta"].as_double() < 0.0) {
-            err_out = "Invalid glp.mod_beta";
-            return nullptr;
-        }
-        cv->mod_beta = static_cast<float>(kvs["glp.mod_beta"].as_double());
     }
     if (has_key("glp.mod_biases")) {
         if (kvs["glp.mod_biases"].type != GgufType::STRING ||
-            !parse_layer_float_map(kvs["glp.mod_biases"].str, mod_biases_map, err_out) ||
-            !check_layer_subset(mod_biases_map, "glp.mod_biases")) return nullptr;
+            !parse_layer_float_map(kvs["glp.mod_biases"].str, mod_biases_map, err_out)) return nullptr;
+        for (const auto& kv : mod_biases_map) {
+            if (mod_tensors.find(kv.first) == mod_tensors.end()) {
+                err_out = "glp.mod_biases references layer " + std::to_string(kv.first) + " without mod.<L> tensor";
+                return nullptr;
+            }
+        }
     }
-    for (const auto& kv : mod_tensors) {
-        int L = kv.first;
-        if (cv->mode != GlpMode::PROJECT) { err_out = "mod.* tensors require glp.mode=project"; return nullptr; }
-        if (dir_tensors.find(L) == dir_tensors.end()) {
-            err_out = "mod." + std::to_string(L) + " must exist in direction.*";
-            return nullptr;
-        }
-        const auto& mti = *kv.second;
-        if (mti.dims.size() != 1 || static_cast<int>(mti.dims[0]) != expected_width) {
-            err_out = "mod." + std::to_string(L) + " must be 1D of width " + std::to_string(expected_width);
-            return nullptr;
-        }
-        std::vector<float> mvals;
-        if (!read_tensor_f32(data_base, data_size, mti, mvals, err_out)) return nullptr;
-        raw_mods[L] = std::move(mvals);
+    if (!gate_vec_host.empty()) {
+        if (!upload_f32(gate_vec_host, cv->d_gate_vec, err_out)) return nullptr;
     }
 
     if (has_key("controlvector.env.quant_sha256") && !model_quant_sha256.empty() &&

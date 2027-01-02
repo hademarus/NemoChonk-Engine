@@ -29,8 +29,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("RAYON_NUM_THREADS", "1")
 
-from tekken_tokenizer import (IMAGE_FORMATS, TekkenTokenizer, legacy_tool_calls, new_call_id,
-                              split_reasoning_and_tools, split_think_prefix)
+from tekken_tokenizer import IMAGE_FORMATS, TekkenTokenizer, legacy_tool_calls, new_call_id, split_think_prefix
 from jev_api import (
     JevValidationError,
     OptionTokenCache,
@@ -3101,11 +3100,12 @@ def make_handler(
                     self._send_json(400, {"error": "add_special_tokens must be a boolean"})
                     return
                 if isinstance(raw_prompt, str):
-                    if raw_add_special is None:
+                    if raw_add_special is None and isinstance(tokenizer, TekkenTokenizer):
                         prompt_ids = tokenizer.encode_prompt_with_specials(raw_prompt, add_bos_if_missing=True)
                     else:
+                        add_special = True if raw_add_special is None else raw_add_special
                         encoded = tokenizer.encode_text(raw_prompt)
-                        prompt_ids = ([tokenizer.bos_id] + encoded) if raw_add_special else encoded
+                        prompt_ids = ([tokenizer.bos_id] + encoded) if add_special else encoded
                 elif isinstance(raw_prompt, list) and all(type(t) is int and t >= 0 for t in raw_prompt):
                     prompt_ids = list(raw_prompt)
                     if raw_add_special is True and (not prompt_ids or prompt_ids[0] != tokenizer.bos_id):
@@ -3459,7 +3459,7 @@ def make_handler(
                         last_token = int(ev["token"])
                         if last_token in stop_ids:
                             stopped_by_seq = True
-                            break
+                            continue
                         gen_ids.append(last_token)
                         if stop_seqs:
                             cur_txt = tokenizer.decode_ids(gen_ids, skip_special=False)

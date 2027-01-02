@@ -149,11 +149,22 @@ __global__ void glp_apply_direct_kernel(
     }
     __syncthreads();
 
-    // Optional per-token modulator mod.<L>
+    // Optional per-token modulator mod.<L> (per GLP-0006, PER_STREAM averages across streams)
     if (d_mod != nullptr) {
         double m_part = 0.0;
-        for (int i = threadIdx.x; i < vec_width; i += GLP_THREADS) {
-            m_part += static_cast<double>(__bfloat162float(h_ptr[i])) * static_cast<double>(d_mod[i]);
+        if (stream_units > 1) {
+            const __nv_bfloat16* row_base = buf + static_cast<int64_t>(row_idx) * num_streams * dim;
+            double inv_s = 1.0 / static_cast<double>(num_streams);
+            for (int i = threadIdx.x; i < dim; i += GLP_THREADS) {
+                double hm = 0.0;
+                for (int s = 0; s < num_streams; ++s)
+                    hm += static_cast<double>(__bfloat162float(row_base[static_cast<int64_t>(s) * dim + i]));
+                m_part += (hm * inv_s) * static_cast<double>(d_mod[i]);
+            }
+        } else {
+            for (int i = threadIdx.x; i < vec_width; i += GLP_THREADS) {
+                m_part += static_cast<double>(__bfloat162float(h_ptr[i])) * static_cast<double>(d_mod[i]);
+            }
         }
         double m_dot = block_reduce_sum_f64(m_part, smem);
         if (threadIdx.x == 0) {
@@ -630,6 +641,35 @@ __global__ void glp_apply_graph_rows_kernel(
         vec_width    = dim;
     }
 
+    if (threadIdx.x == 0) {
+        s_mod_mult = 1.0f;
+    }
+    __syncthreads();
+
+    if (mode == 0 && d_mod != nullptr) {
+        double m_part = 0.0;
+        if (stream_units > 1) {
+            double inv_s = 1.0 / static_cast<double>(num_streams);
+            for (int i = threadIdx.x; i < dim; i += GLP_THREADS) {
+                double hm = 0.0;
+                for (int s = 0; s < num_streams; ++s)
+                    hm += static_cast<double>(__bfloat162float(row_ptr[static_cast<int64_t>(s) * dim + i]));
+                m_part += (hm * inv_s) * static_cast<double>(d_mod[i]);
+            }
+        } else {
+            for (int i = threadIdx.x; i < vec_width; i += GLP_THREADS) {
+                m_part += static_cast<double>(__bfloat162float(row_ptr[i])) * static_cast<double>(d_mod[i]);
+            }
+        }
+        double m_dot = block_reduce_sum_f64(m_part, smem);
+        if (threadIdx.x == 0) {
+            double x = -static_cast<double>(mod_beta) * (m_dot - static_cast<double>(mod_bias));
+            double m = (x > 60.0) ? 0.0 : ((x < -60.0) ? 1.0 : (1.0 / (1.0 + exp(x))));
+            s_mod_mult = static_cast<float>(m);
+        }
+        __syncthreads();
+    }
+
     for (int su = 0; su < stream_units; ++su) {
         __nv_bfloat16* h_ptr = row_ptr + static_cast<int64_t>(su) * dim;
         if (mode == 1) {
@@ -644,24 +684,9 @@ __global__ void glp_apply_graph_rows_kernel(
 
         if (threadIdx.x == 0) {
             s_any_nonzero = 0;
-            s_mod_mult = 1.0f;
             s_norm_scale = 1.0f;
         }
         __syncthreads();
-
-        if (d_mod != nullptr) {
-            double m_part = 0.0;
-            for (int i = threadIdx.x; i < vec_width; i += GLP_THREADS) {
-                m_part += static_cast<double>(__bfloat162float(h_ptr[i])) * static_cast<double>(d_mod[i]);
-            }
-            double m_dot = block_reduce_sum_f64(m_part, smem);
-            if (threadIdx.x == 0) {
-                double x = -static_cast<double>(mod_beta) * (m_dot - static_cast<double>(mod_bias));
-                double m = (x > 60.0) ? 0.0 : ((x < -60.0) ? 1.0 : (1.0 / (1.0 + exp(x))));
-                s_mod_mult = static_cast<float>(m);
-            }
-            __syncthreads();
-        }
 
         const float* read_mat = (d_probe != nullptr) ? d_probe : d_dir;
         for (int r = 0; r < rank; ++r) {
